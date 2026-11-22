@@ -871,6 +871,7 @@ class WorkflowProgress:
         when_values=None,
         subworkflow_invocation: WorkflowInvocation | None = None,
         input_overrides: dict[int, Any] | None = None,
+        value_from_values: dict[str | None, Any] | None = None,
     ) -> WorkflowInvoker:
         subworkflow_invocation = subworkflow_invocation or self._subworkflow_invocation(step)
         subworkflow_invocation.handler = self.workflow_invocation.handler
@@ -883,6 +884,7 @@ class WorkflowProgress:
             subworkflow_collection_info=subworkflow_collection_info,
             when_values=when_values,
             input_overrides=input_overrides,
+            value_from_values=value_from_values,
         )
         subworkflow_invocation = subworkflow_progress.workflow_invocation
         return WorkflowInvoker(
@@ -900,7 +902,13 @@ class WorkflowProgress:
         subworkflow_collection_info=None,
         when_values=None,
         input_overrides: dict[int, Any] | None = None,
+        value_from_values: dict[str | None, Any] | None = None,
     ) -> "WorkflowProgress":
+        """Build the progress of ``step``'s subworkflow.
+
+        ``value_from_values`` holds the results of ``step``'s input ``value_from`` expressions by
+        input name; they replace what the matching subworkflow inputs would otherwise receive.
+        """
         subworkflow = subworkflow_invocation.workflow
         if disconnected_input_steps := modules.disconnected_required_subworkflow_inputs(step, subworkflow):
             raise modules.FailWorkflowEvaluation(
@@ -936,6 +944,8 @@ class WorkflowProgress:
                 default = modules.subworkflow_input_default(step, input_subworkflow_step)
                 if default is not NO_REPLACEMENT:
                     subworkflow_inputs[subworkflow_step_id] = default
+            if value_from_values and input_subworkflow_step.label in value_from_values:
+                subworkflow_inputs[subworkflow_step_id] = value_from_values[input_subworkflow_step.label]
 
         return WorkflowProgress(
             subworkflow_invocation,
@@ -1090,7 +1100,9 @@ class WorkflowProgress:
         return modules.evaluate_loop_value_from(self, step, expression, inputs, value)
 
     def _evaluate_loop_when(self, step: "WorkflowStep", inputs: dict[str, Any]) -> bool:
-        return bool(modules.evaluate_value_from_expressions(self, step, execution_state={}, extra_step_state=inputs))
+        step_state: dict[str | None, Any] = dict(inputs.items())
+        _, when_value = modules.evaluate_step_expressions(self, step, step_state)
+        return bool(when_value)
 
     def _check_loop_iteration_settled(
         self,
