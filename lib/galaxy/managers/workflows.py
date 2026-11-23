@@ -943,16 +943,16 @@ def _check_step_input_value_from(module: WorkflowModule, step: model.WorkflowSte
     where = f"Step {workflow_step_name(step)}, input '{input_name}'"
     if not isinstance(module, (ToolModule, SubWorkflowModule)):
         raise exceptions.RequestParameterInvalidException(
-            f"{where}: value_from is supported on tool and subworkflow steps only."
+            f"{where}: valueFrom (value_from) is supported on tool and subworkflow steps only."
         )
     if "|" in input_name:
         raise exceptions.RequestParameterInvalidException(
-            f"{where}: value_from is not supported on a parameter inside a conditional, repeat or section."
+            f"{where}: valueFrom (value_from) is not supported on a parameter inside a conditional, repeat or section."
         )
     input_types = {input_dict["name"]: input_dict["input_type"] for input_dict in module.get_all_inputs()}
     if input_types.get(input_name) in ("dataset", "dataset_collection"):
         raise exceptions.RequestParameterInvalidException(
-            f"{where}: value_from is supported on parameter inputs only, not on data or collection inputs."
+            f"{where}: valueFrom (value_from) is supported on parameter inputs only, not on data or collection inputs."
         )
 
 
