@@ -5,7 +5,9 @@ values. The others test rules that only Galaxy has: the iteration limit, cancell
 body jobs, the nesting depth, collection feedback, export and import, and other job runners.
 """
 
+import json
 import os
+import zipfile
 from copy import deepcopy
 from textwrap import indent
 from typing import Any
@@ -128,6 +130,13 @@ steps:
     for end in range(1, depth + 1):
         loops["/".join(label_path[:end])] = SINGLE_VARIABLE_LOOP["loop"]
     return loop_workflow(body, loops)
+
+
+def _format2_step(workflow: dict[str, Any], label: str) -> dict[str, Any]:
+    steps = workflow["steps"]
+    if isinstance(steps, dict):
+        return steps[label]
+    return next(step for step in steps if step.get("label") == label or step.get("id") == label)
 
 
 def _step_by_label(steps: dict[str, Any], label: str) -> dict[str, Any]:
@@ -1159,8 +1168,11 @@ steps:
 
     def test_validate_loop_fail_list_output_source(self):
         for rule, message in (
-            ({"output_source": ["osmall", "missing"], "pick_value": "first_non_null"}, "'missing' is not an output"),
-            ({"output_source": "osmall", "link_merge": "merge_nested"}, "need a list output_source"),
+            (
+                {"output_source": ["osmall", "missing"], "pick_value": "first_non_null"},
+                "'missing', which is not an output",
+            ),
+            ({"output_source": "osmall", "link_merge": "merge_nested"}, "need a list of outputs to feed it from"),
             ({"output_source": ["osmall", "obig"], "pick_value": "any_non_null"}, "Invalid loop definition"),
         ):
             workflow = self._two_branch_loop(rule, "$(inputs.a < 5)", "$(inputs.a >= 5)", "last_iteration")
@@ -1330,9 +1342,57 @@ steps:
         reimported_id = self.workflow_populator.create_workflow(downloaded)
         reimported = self.workflow_populator.download_workflow(reimported_id, style="ga")
         assert _step_by_label(reimported["steps"], "loop")["loop"] == loop_step["loop"]
-        response = self.workflow_populator.download_workflow_raw(workflow_id, style="format2")
+        format2 = self.workflow_populator.download_workflow(workflow_id, style="format2")
+        assert _format2_step(format2, "loop")["loop"] == {"i1": {"outputSource": "o1"}}
+        assert "outputMethod" not in _format2_step(format2, "loop")
+
+    def _post_format2(self, format2: str):
+        return self._post("workflows", data={"workflow": json.dumps({"yaml_content": format2})})
+
+    def test_format2_import_refusals(self):
+        # Galaxy's own checks, reached through the server's Format 2 conversion.
+        loop_step = f"""
+class: GalaxyWorkflow
+inputs:
+  i1: int
+steps:
+  loop:
+    in:
+      i1: i1
+    when: $(inputs.i1 < 10)
+{{loop}}
+    run:
+{indent(ADD_TWO_BODY, " " * 6)}
+"""
+        for loop, message in (
+            ("    loop:\n      i1: {outputSource: [o1, o2], pickValue: all_non_null}", "need pickValue (pick_value)"),
+            ("    loop:\n      i1: [o1, o2]", "need pickValue (pick_value) 'first_non_null' or 'the_only_non_null'"),
+            (
+                "    loop:\n      i1: {outputSource: [o1, o2], pickValue: first_non_null, linkMerge: merge_flattened}",
+                "linkMerge (link_merge) 'merge_flattened' is not supported yet",
+            ),
+            ("    loop:\n      i1: missing", "names 'missing', which is not an output of the subworkflow"),
+            ("    outputMethod: all_iterations", "outputMethod is only valid with a loop"),
+        ):
+            response = self._post_format2(loop_step.replace("{loop}", loop))
+            self._assert_status_code_is(response, 400)
+            assert message in response.json()["err_msg"], response.json()
+        on_tool_step = """
+class: GalaxyWorkflow
+inputs:
+  i1: int
+steps:
+  add:
+    tool_id: expression_add_int
+    in:
+      a: i1
+    when: $(inputs.a < 10)
+    loop:
+      a: sum
+"""
+        response = self._post_format2(on_tool_step)
         self._assert_status_code_is(response, 400)
-        assert "cannot be exported to format2 yet" in response.json()["err_msg"]
+        assert "a loop is only allowed on a subworkflow step" in response.json()["err_msg"]
 
     def test_validate_loop_fail_no_ext(self):
         workflow = single_loop_workflow("$(inputs.i1 < 10)")
@@ -1602,6 +1662,19 @@ class TestWorkflowLoopExport(BaseWorkflowLoopIntegrationTestCase, UsesCeleryTask
     def handle_galaxy_config_kwds(cls, config):
         super().handle_galaxy_config_kwds(config)
         UsesCeleryTasks.handle_galaxy_config_kwds(config)
+
+    def test_ro_crate_main_entity_has_the_loop(self):
+        summary = self._run(single_loop_workflow("$(inputs.i1 < 4)"), {"i1": {"value": 1, "type": "raw"}})
+        crate_path = self.workflow_populator.download_invocation_to_store(
+            summary.invocation_id, extension="rocrate.zip"
+        )
+        with zipfile.ZipFile(crate_path) as crate:
+            metadata = json.loads(crate.read("ro-crate-metadata.json"))
+            root = next(entity for entity in metadata["@graph"] if entity["@id"] == "./")
+            main_entity = root["mainEntity"]["@id"]
+            assert main_entity.endswith(".gxwf.yml")
+            workflow = yaml.safe_load(crate.read(main_entity))
+        assert _format2_step(workflow, "loop")["loop"] == {"i1": {"outputSource": "o1"}}
 
     def test_export_import_keeps_iterations(self):
         summary = self._run(single_loop_workflow("$(inputs.i1 < 4)"), {"i1": {"value": 1, "type": "raw"}})

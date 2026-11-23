@@ -101,7 +101,7 @@ class LoopInput(BaseModel):
     @model_validator(mode="after")
     def _has_a_value(self) -> "LoopInput":
         if self.output_source is None and self.default is None and self.value_from is None:
-            raise ValueError("a loop input needs output_source, default or value_from")
+            raise ValueError("a loop input needs outputSource (output_source), default or valueFrom (value_from)")
         return self
 
 
@@ -174,7 +174,7 @@ def _validate_loop_step(step: "WorkflowStep") -> None:
     for step_input in step.inputs:
         if step_input.default_value_set or step_input.value_from is not None:
             raise RequestParameterInvalidException(
-                f"Step {name}: a default or value_from on input '{step_input.name}' of a loop step is not supported yet."
+                f"Step {name}: a default or valueFrom (value_from) on input '{step_input.name}' of a loop step is not supported yet."
             )
     if not step.when_expression:
         raise RequestParameterInvalidException(f"Step {name}: a loop step needs a 'when' expression.")
@@ -204,7 +204,8 @@ def _validate_loop_step(step: "WorkflowStep") -> None:
         for source in sources:
             if source is not None and source not in output_labels:
                 raise RequestParameterInvalidException(
-                    f"Step {name}: loop output_source '{source}' is not an output of the subworkflow."
+                    f"Step {name}: the outputSource (output_source) of loop input '{input_name}' names '{source}', "
+                    "which is not an output of the subworkflow."
                 )
         _validate_several_sources(name, input_name, rule)
         if rule.default is not None:
@@ -216,7 +217,7 @@ def _validate_loop_step(step: "WorkflowStep") -> None:
                 raise RequestParameterInvalidException(f"Step {name}: loop input '{input_name}': {e}")
             if unconnected := _unconnected_reference(rule.value_from, connected_inputs):
                 raise RequestParameterInvalidException(
-                    f"Step {name}: the value_from of loop input '{input_name}' uses input '{unconnected}', "
+                    f"Step {name}: the valueFrom (value_from) of loop input '{input_name}' uses input '{unconnected}', "
                     "which is not connected."
                 )
     if _statically_mapped_over(step):
@@ -249,17 +250,21 @@ def _validate_several_sources(step_name: str, input_name: str, rule: LoopInput) 
     prefix = f"Step {step_name}: loop input '{input_name}'"
     if not isinstance(rule.output_source, list):
         if rule.link_merge is not None or rule.pick_value is not None:
-            raise RequestParameterInvalidException(f"{prefix}: link_merge and pick_value need a list output_source.")
+            raise RequestParameterInvalidException(
+                f"{prefix}: linkMerge (link_merge) and pickValue (pick_value) need a list of outputs to feed it from."
+            )
         return
     if len(rule.output_source) < 2:
         raise RequestParameterInvalidException(
-            f"{prefix}: a list output_source needs two or more outputs; name a single output without a list."
+            f"{prefix}: a list of outputs to feed it from needs two or more; name a single output without a list."
         )
     if rule.link_merge == LoopLinkMerge.merge_flattened:
-        raise RequestParameterInvalidException(f"{prefix}: link_merge 'merge_flattened' is not supported yet.")
+        raise RequestParameterInvalidException(
+            f"{prefix}: linkMerge (link_merge) 'merge_flattened' is not supported yet."
+        )
     if rule.pick_value not in (LoopPickValue.first_non_null, LoopPickValue.the_only_non_null):
         raise RequestParameterInvalidException(
-            f"{prefix}: a list output_source needs pick_value 'first_non_null' or 'the_only_non_null'; "
+            f"{prefix}: several outputs to feed it from need pickValue (pick_value) 'first_non_null' or 'the_only_non_null'; "
             "otherwise the value would be a list of the outputs' values, which no dataset, collection "
             "or parameter input can take yet."
         )

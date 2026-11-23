@@ -92,13 +92,13 @@ def test_loop_step_input_default_refused():
     step_input = workflow.steps[1].inputs[0]
     step_input.default_value = 5
     step_input.default_value_set = True
-    assert_refused(workflow, "a default or value_from on input 'i1' of a loop step is not supported yet")
+    assert_refused(workflow, "a default or valueFrom (value_from) on input 'i1' of a loop step is not supported yet")
 
 
 def test_loop_step_input_value_from_refused():
     workflow = yaml_to_model(loop_step_yaml())
     workflow.steps[1].inputs[0].value_from = "$(inputs.i1 + 1)"
-    assert_refused(workflow, "a default or value_from on input 'i1' of a loop step is not supported yet")
+    assert_refused(workflow, "a default or valueFrom (value_from) on input 'i1' of a loop step is not supported yet")
 
 
 def test_loop_needs_when():
@@ -127,7 +127,10 @@ def test_loop_input_must_be_a_subworkflow_input():
 
 def test_loop_output_source_must_be_a_subworkflow_output():
     workflow = yaml_to_model(loop_step_yaml(loop={"inputs": {"i1": {"output_source": "missing"}}}))
-    assert_refused(workflow, "loop output_source 'missing' is not an output of the subworkflow")
+    assert_refused(
+        workflow,
+        "the outputSource (output_source) of loop input 'i1' names 'missing', which is not an output of the subworkflow",
+    )
 
 
 ALL_ITERATIONS_LOOP = {"inputs": {"i1": {"output_source": "o1"}}, "output_method": "all_iterations"}
@@ -139,7 +142,8 @@ def test_loop_output_source_may_be_an_unlabelled_output():
         yaml_to_model(loop_step_yaml(loop={"inputs": {"i1": {"output_source": "2:sum"}}}, body=body)), True
     )
     assert_refused(
-        yaml_to_model(loop_step_yaml(body=body)), "loop output_source 'o1' is not an output of the subworkflow"
+        yaml_to_model(loop_step_yaml(body=body)),
+        "the outputSource (output_source) of loop input 'i1' names 'o1', which is not an output of the subworkflow",
     )
 
 
@@ -207,7 +211,7 @@ def test_loop_unknown_key_refused():
 def test_loop_input_needs_a_value():
     with pytest.raises(RequestParameterInvalidException) as exc_info:
         parse_loop({"inputs": {"i1": {}}})
-    assert "needs output_source, default or value_from" in str(exc_info.value)
+    assert "needs outputSource (output_source), default or valueFrom (value_from)" in str(exc_info.value)
 
 
 def test_loop_value_from_without_output_source():
@@ -222,7 +226,7 @@ def test_loop_value_from_must_use_connected_inputs():
         loop = {"inputs": {"i1": {"value_from": value_from}}}
         assert_refused(
             yaml_to_model(loop_step_yaml(loop=loop)),
-            "the value_from of loop input 'i1' uses input 'i2', which is not connected",
+            "the valueFrom (value_from) of loop input 'i1' uses input 'i2', which is not connected",
         )
 
 
@@ -230,7 +234,7 @@ def test_loop_value_from_of_unconnected_input_may_not_read_itself():
     loop = {"inputs": {"i2": {"value_from": "$(inputs.i2 + 1)"}, "i1": {"output_source": "o1"}}}
     assert_refused(
         yaml_to_model(loop_step_yaml(loop=loop)),
-        "the value_from of loop input 'i2' uses input 'i2', which is not connected",
+        "the valueFrom (value_from) of loop input 'i2' uses input 'i2', which is not connected",
     )
 
 
@@ -493,21 +497,30 @@ def test_list_output_source_with_pick_value():
 @pytest.mark.parametrize(
     "rule,message",
     [
-        ({"output_source": ["o1", "missing"], "pick_value": "first_non_null"}, "'missing' is not an output"),
-        ({"output_source": ["o1", "o2"]}, "a list output_source needs pick_value"),
-        ({"output_source": ["o1", "o2"], "pick_value": "all_non_null"}, "a list output_source needs pick_value"),
+        ({"output_source": ["o1", "missing"], "pick_value": "first_non_null"}, "'missing', which is not an output"),
+        ({"output_source": ["o1", "o2"]}, "several outputs to feed it from need pickValue (pick_value)"),
+        (
+            {"output_source": ["o1", "o2"], "pick_value": "all_non_null"},
+            "several outputs to feed it from need pickValue (pick_value)",
+        ),
         (
             {"output_source": ["o1", "o2"], "link_merge": "merge_flattened", "pick_value": "first_non_null"},
-            "'merge_flattened' is not supported yet",
+            "linkMerge (link_merge) 'merge_flattened' is not supported yet",
         ),
-        ({"output_source": "o1", "link_merge": "merge_nested"}, "link_merge and pick_value need a list output_source"),
+        (
+            {"output_source": "o1", "link_merge": "merge_nested"},
+            "linkMerge (link_merge) and pickValue (pick_value) need a list of outputs to feed it from",
+        ),
         (
             {"output_source": "o1", "pick_value": "first_non_null"},
-            "link_merge and pick_value need a list output_source",
+            "linkMerge (link_merge) and pickValue (pick_value) need a list of outputs to feed it from",
         ),
         ({"output_source": ["o1", "o2"], "pick_value": "last_non_null"}, "Invalid loop definition"),
-        ({"output_source": ["o1"], "pick_value": "first_non_null"}, "a list output_source needs two or more outputs"),
-        ({"output_source": [], "pick_value": "first_non_null"}, "a list output_source needs two or more outputs"),
+        (
+            {"output_source": ["o1"], "pick_value": "first_non_null"},
+            "a list of outputs to feed it from needs two or more",
+        ),
+        ({"output_source": [], "pick_value": "first_non_null"}, "a list of outputs to feed it from needs two or more"),
     ],
 )
 def test_list_output_source_refused(rule, message):

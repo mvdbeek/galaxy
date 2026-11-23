@@ -155,7 +155,6 @@ from galaxy.workflow.loop import (
     check_loops_enabled,
     parse_loop,
     validate_workflow_loops,
-    workflow_has_loop,
 )
 from galaxy.workflow.modules import (
     ConnectedInputName,
@@ -987,16 +986,14 @@ class WorkflowContentsManager(UsesAnnotations):
 
         as_dict = {"src": "from_path", "path": path}
         workflow_class, as_dict, object_id = artifact_class(trans, as_dict, allow_in_directory=allow_in_directory)
-        if workflow_class == "GalaxyWorkflow":
-            # Format 2 Galaxy workflow.
-            galaxy_interface = None
-            import_options = ImportOptions()
-            import_options.deduplicate_subworkflows = True
-            # leave steps written without a position unplaced, so the editor lays them out
-            import_options.default_positions = False
-            as_dict = python_to_workflow(
-                as_dict, galaxy_interface, workflow_directory=None, import_options=import_options
-            )
+        assert workflow_class == "GalaxyWorkflow"
+        # Format 2 Galaxy workflow.
+        galaxy_interface = None
+        import_options = ImportOptions()
+        import_options.deduplicate_subworkflows = True
+        # leave steps written without a position unplaced, so the editor lays them out
+        import_options.default_positions = False
+        as_dict = python_to_workflow(as_dict, galaxy_interface, workflow_directory=None, import_options=import_options)
         raw_description = RawWorkflowDescription(as_dict)
         created_workflow = self.build_workflow_from_raw_description(trans, raw_description, WorkflowCreateOptions())
         return created_workflow.workflow
@@ -1032,7 +1029,9 @@ class WorkflowContentsManager(UsesAnnotations):
                 as_dict = python_to_workflow(
                     as_dict, galaxy_interface, workflow_directory=workflow_directory, import_options=import_options
                 )
-            except yaml.scanner.ScannerError as e:
+            except (yaml.scanner.ScannerError, ValueError) as e:
+                # gxformat2 raises ValueError, pydantic's ValidationError among them, for a malformed workflow.
+                log.debug("gxformat2 could not convert a Format 2 workflow", exc_info=True)
                 raise exceptions.MalformedContents(str(e))
         return RawWorkflowDescription(as_dict, workflow_path)
 
@@ -1366,10 +1365,6 @@ class WorkflowContentsManager(UsesAnnotations):
         """
 
         def to_format_2(wf_dict, **kwds):
-            if workflow_has_loop(workflow):
-                raise exceptions.RequestParameterInvalidException(
-                    "Workflows with a loop cannot be exported to format2 yet, export them as .ga instead."
-                )
             return from_galaxy_native(wf_dict, None, **kwds)
 
         if version is None and instance_id:
@@ -2516,7 +2511,7 @@ class WorkflowContentsManager(UsesAnnotations):
             for input_name, input_dict in step_dict.get("in", {}).items():
                 if "value_from" in input_dict or "valueFrom" in input_dict:
                     raise exceptions.RequestParameterInvalidException(
-                        f"A value_from on input '{input_name}' of a loop step is not supported yet."
+                        f"A valueFrom (value_from) on input '{input_name}' of a loop step is not supported yet."
                     )
             step.loop = parse_loop(step_dict["loop"]).model_dump(mode="json", exclude_none=True)
         if dry_run:
