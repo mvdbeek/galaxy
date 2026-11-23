@@ -1,3 +1,5 @@
+import json
+from textwrap import indent
 from typing import Any
 
 import pytest
@@ -22,47 +24,77 @@ from galaxy.workflow.loop import (
 )
 from .workflow_support import (
     expression_json_hda,
-    yaml_to_model,
+    format2_to_model,
 )
 
+# Adds 1 to i1; i2 is an input of the body that the loop step leaves unconnected.
 ADD_ONE_BODY = """
+class: GalaxyWorkflow
+inputs:
+  i1: int
+  i2: int
+outputs:
+  o1:
+    outputSource: add/sum
 steps:
-  - type: parameter_input
-    label: i1
-    tool_inputs: {parameter_type: integer, optional: false}
-  - type: parameter_input
-    label: i2
-    tool_inputs: {parameter_type: integer, optional: false}
-  - type: tool
+  add:
     tool_id: expression_add_int
-    workflow_outputs:
-      - {output_name: sum, label: o1}
+    in:
+      a: i1
 """
 
+COLLECTION_BODY = """
+class: GalaxyWorkflow
+inputs:
+  i1:
+    type: collection
+    collection_type: list
+outputs:
+  o1:
+    outputSource: sort/output
+steps:
+  sort:
+    tool_id: __SORTLIST__
+    in:
+      input: i1
+"""
 
-def loop_step_yaml(
+COLLECTION_INPUT = "{type: collection, collection_type: list}"
+
+
+def loop_workflow(
     loop: dict[str, Any] | None = None,
     when: str | None = "$(inputs.i1 < 10)",
     body: str = ADD_ONE_BODY,
-    input_type: str = "parameter_input",
-    input_tool_inputs: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    loop = loop if loop is not None else {"inputs": {"i1": {"output_source": "o1"}}}
-    return {
-        "steps": [
-            {"type": input_type, "label": "i1", "tool_inputs": input_tool_inputs or {"parameter_type": "integer"}},
-            {
-                "type": "subworkflow",
-                "label": "loop",
-                "loop": loop,
-                "when_expression": when,
-                "subworkflow": body,
-                "inputs": {
-                    "i1": {"connections": [{"@output_step": 0, "output_name": "output", "@input_subworkflow_step": 0}]}
-                },
-            },
-        ]
-    }
+    input_type: str = "int",
+    output_method: str | None = None,
+) -> str:
+    """A Format 2 workflow whose step ``loop`` runs ``body`` in a loop; by default o1 feeds i1."""
+    fields: dict[str, Any] = {"loop": loop if loop is not None else {"i1": "o1"}}
+    if when is not None:
+        fields["when"] = when
+    if output_method is not None:
+        fields["outputMethod"] = output_method
+    step_fields = "\n".join(f"{key}: {json.dumps(value)}" for key, value in fields.items())
+    return f"""
+class: GalaxyWorkflow
+inputs:
+  i1: {input_type}
+outputs:
+  o1:
+    outputSource: loop/o1
+steps:
+  loop:
+    in:
+      i1: i1
+{indent(step_fields, " " * 4)}
+    run:
+{indent(body, " " * 6)}
+"""
+
+
+def loop_model(**kwds) -> model.Workflow:
+    return format2_to_model(loop_workflow(**kwds))
 
 
 def assert_refused(workflow: model.Workflow, message: str, enabled: bool = True) -> None:
@@ -72,135 +104,143 @@ def assert_refused(workflow: model.Workflow, message: str, enabled: bool = True)
 
 
 def test_valid_loop():
-    validate_workflow_loops(yaml_to_model(loop_step_yaml()), True)
+    validate_workflow_loops(loop_model(), True)
 
 
 def test_workflow_without_loop_does_not_need_the_feature():
-    workflow = yaml_to_model(loop_step_yaml())
+    workflow = loop_model()
     workflow.steps[1].loop = None
     validate_workflow_loops(workflow, False)
 
 
 def test_loop_refused_when_feature_is_off():
     with pytest.raises(ConfigDoesNotAllowException) as exc_info:
-        validate_workflow_loops(yaml_to_model(loop_step_yaml()), False)
+        validate_workflow_loops(loop_model(), False)
     assert "workflow loops are not enabled" in str(exc_info.value)
 
 
 def test_loop_step_input_default_refused():
-    workflow = yaml_to_model(loop_step_yaml())
+    workflow = loop_model()
     step_input = workflow.steps[1].inputs[0]
-    step_input.default_value = 5
+    # The column is typed bytes, it holds any JSON value.
+    default: Any = 5
+    step_input.default_value = default
     step_input.default_value_set = True
     assert_refused(workflow, "a default or valueFrom (value_from) on input 'i1' of a loop step is not supported yet")
 
 
 def test_loop_step_input_value_from_refused():
-    workflow = yaml_to_model(loop_step_yaml())
-    workflow.steps[1].inputs[0].value_from = "$(inputs.i1 + 1)"
+    workflow = loop_model()
+    value_from: Any = "$(inputs.i1 + 1)"
+    workflow.steps[1].inputs[0].value_from = value_from
     assert_refused(workflow, "a default or valueFrom (value_from) on input 'i1' of a loop step is not supported yet")
 
 
 def test_loop_needs_when():
-    assert_refused(yaml_to_model(loop_step_yaml(when=None)), "needs a 'when' expression")
+    assert_refused(loop_model(when=None), "needs a 'when' expression")
 
 
 def test_loop_when_must_use_connected_inputs():
-    assert_refused(yaml_to_model(loop_step_yaml(when="$(inputs.i2 < 10)")), "uses input 'i2', which is not connected")
-    assert_refused(
-        yaml_to_model(loop_step_yaml(when='$(inputs["i2"] < 10)')), "uses input 'i2', which is not connected"
-    )
+    assert_refused(loop_model(when="$(inputs.i2 < 10)"), "uses input 'i2', which is not connected")
+    assert_refused(loop_model(when='$(inputs["i2"] < 10)'), "uses input 'i2', which is not connected")
 
 
 def test_loop_only_on_subworkflow_step():
-    workflow = yaml_to_model(loop_step_yaml())
-    tool_step = workflow.steps[1].subworkflow.steps[2]
-    tool_step.loop = {"inputs": {"a": {"output_source": "sum"}}}
-    tool_step.when_expression = "$(true)"
-    assert_refused(workflow, "a loop is only allowed on a subworkflow step")
+    # gxformat2 keeps a loop on any step, as CWL allows.
+    body = ADD_ONE_BODY + "    when: $(true)\n    loop:\n      a: sum\n"
+    assert_refused(loop_model(body=body), "a loop is only allowed on a subworkflow step")
 
 
 def test_loop_input_must_be_a_subworkflow_input():
-    workflow = yaml_to_model(loop_step_yaml(loop={"inputs": {"missing": {"output_source": "o1"}}}))
-    assert_refused(workflow, "loop input 'missing' is not an input of the subworkflow")
+    assert_refused(loop_model(loop={"missing": "o1"}), "loop input 'missing' is not an input of the subworkflow")
 
 
 def test_loop_output_source_must_be_a_subworkflow_output():
-    workflow = yaml_to_model(loop_step_yaml(loop={"inputs": {"i1": {"output_source": "missing"}}}))
     assert_refused(
-        workflow,
+        loop_model(loop={"i1": "missing"}),
         "the outputSource (output_source) of loop input 'i1' names 'missing', which is not an output of the subworkflow",
     )
 
 
-ALL_ITERATIONS_LOOP = {"inputs": {"i1": {"output_source": "o1"}}, "output_method": "all_iterations"}
-
-
 def test_loop_output_source_may_be_an_unlabelled_output():
-    body = ADD_ONE_BODY.replace("{output_name: sum, label: o1}", "{output_name: sum}")
-    validate_workflow_loops(
-        yaml_to_model(loop_step_yaml(loop={"inputs": {"i1": {"output_source": "2:sum"}}}, body=body)), True
-    )
+    # Every output of a Format 2 workflow has a label; the editor leaves one out.
+    workflow = loop_model()
+    loop_step = workflow.steps[1]
+    assert loop_step.subworkflow
+    loop_step.subworkflow.steps[2].workflow_outputs[0].label = None
+    loop_step.loop = {"inputs": {"i1": {"output_source": "2:sum"}}}
+    validate_workflow_loops(workflow, True)
+    loop_step.loop = {"inputs": {"i1": {"output_source": "o1"}}}
     assert_refused(
-        yaml_to_model(loop_step_yaml(body=body)),
+        workflow,
         "the outputSource (output_source) of loop input 'i1' names 'o1', which is not an output of the subworkflow",
     )
 
 
 def test_loop_all_iterations():
-    validate_workflow_loops(yaml_to_model(loop_step_yaml(loop=ALL_ITERATIONS_LOOP)), True)
+    validate_workflow_loops(loop_model(output_method="all_iterations"), True)
 
 
-def _body_with_o2(o2_step: str) -> str:
-    """ADD_ONE_BODY plus a step whose output is labelled o2."""
-    return ADD_ONE_BODY + o2_step
-
-
-PARAMETER_PASSTHROUGH = """
-  - type: parameter_input
-    label: i3
-    tool_inputs: {parameter_type: integer, optional: false}
-    workflow_outputs:
-      - {output_name: output, label: o2}
-"""
-
-NESTED_PARAMETER = """
-  - type: subworkflow
-    subworkflow:
-      steps:
-        - type: parameter_input
-          label: x
-          tool_inputs: {parameter_type: integer, optional: false}
-          workflow_outputs:
-            - {output_name: output, label: x}
-    inputs:
-      x:
-        connections:
-          - {"@output_step": 0, output_name: output, "@input_subworkflow_step": 0}
-    workflow_outputs:
-      - {output_name: x, label: o2}
-"""
-
-PICKED_PARAMETER = """
-  - type: pick_value
-    tool_inputs: {mode: first_non_null}
-    inputs:
-      input_0:
-        connections:
-          - {"@output_step": 0, output_name: output}
-    workflow_outputs:
-      - {output_name: output, label: o2}
+def _body_with_o2(o2_steps: str, o2_source: str, inputs: str = "") -> str:
+    """ADD_ONE_BODY plus an output o2 fed from ``o2_source``."""
+    return f"""
+class: GalaxyWorkflow
+inputs:
+  i1: int
+  i2: int
+{inputs}
+outputs:
+  o1:
+    outputSource: add/sum
+  o2:
+    outputSource: {o2_source}
+steps:
+  add:
+    tool_id: expression_add_int
+    in:
+      a: i1
+{o2_steps}
 """
 
 
-@pytest.mark.parametrize("o2_step", [PARAMETER_PASSTHROUGH, NESTED_PARAMETER, PICKED_PARAMETER])
-def test_loop_all_iterations_of_parameter_output_refused(o2_step):
-    workflow = yaml_to_model(loop_step_yaml(loop=ALL_ITERATIONS_LOOP, body=_body_with_o2(o2_step)))
+PARAMETER_PASSTHROUGH = _body_with_o2("", "i3", inputs="  i3: int")
+
+NESTED_PARAMETER = _body_with_o2(
+    """  nested:
+    in:
+      x: i1
+    run:
+      class: GalaxyWorkflow
+      inputs:
+        x: int
+      outputs:
+        x:
+          outputSource: x
+      steps: {}
+""",
+    "nested/x",
+)
+
+PICKED_PARAMETER = _body_with_o2(
+    """  pick:
+    type: pick_value
+    state:
+      mode: first_non_null
+    in:
+      input_0: i1
+""",
+    "pick/output",
+)
+
+
+@pytest.mark.parametrize("body", [PARAMETER_PASSTHROUGH, NESTED_PARAMETER, PICKED_PARAMETER])
+def test_loop_all_iterations_of_parameter_output_refused(body):
+    workflow = loop_model(output_method="all_iterations", body=body)
     assert_refused(workflow, "output 'o2' is a parameter; collecting parameters of all iterations is not supported yet")
 
 
 def test_loop_needs_feedback():
-    assert_refused(yaml_to_model(loop_step_yaml(loop={"inputs": {}})), "Invalid loop definition")
+    assert_refused(loop_model(loop={}), "Invalid loop definition")
 
 
 def test_loop_unknown_key_refused():
@@ -215,96 +255,80 @@ def test_loop_input_needs_a_value():
 
 
 def test_loop_value_from_without_output_source():
-    validate_workflow_loops(
-        yaml_to_model(loop_step_yaml(loop={"inputs": {"i1": {"value_from": "$(inputs.i1 + 1)"}}})), True
-    )
+    validate_workflow_loops(loop_model(loop={"i1": {"valueFrom": "$(inputs.i1 + 1)"}}), True)
 
 
 def test_loop_value_from_must_use_connected_inputs():
     # The first value_from sees the first iteration's inputs, which hold only connected inputs.
     for value_from in ("$(inputs.i2 + 1)", '$(inputs["i2"])'):
-        loop = {"inputs": {"i1": {"value_from": value_from}}}
         assert_refused(
-            yaml_to_model(loop_step_yaml(loop=loop)),
+            loop_model(loop={"i1": {"valueFrom": value_from}}),
             "the valueFrom (value_from) of loop input 'i1' uses input 'i2', which is not connected",
         )
 
 
 def test_loop_value_from_of_unconnected_input_may_not_read_itself():
-    loop = {"inputs": {"i2": {"value_from": "$(inputs.i2 + 1)"}, "i1": {"output_source": "o1"}}}
+    loop = {"i2": {"valueFrom": "$(inputs.i2 + 1)"}, "i1": "o1"}
     assert_refused(
-        yaml_to_model(loop_step_yaml(loop=loop)),
-        "the valueFrom (value_from) of loop input 'i2' uses input 'i2', which is not connected",
+        loop_model(loop=loop), "the valueFrom (value_from) of loop input 'i2' uses input 'i2', which is not connected"
     )
 
 
 def test_loop_value_from_must_parse():
-    workflow = yaml_to_model(loop_step_yaml(loop={"inputs": {"i1": {"value_from": "$(inputs.i1 + 1"}}}))
-    assert_refused(workflow, "loop input 'i1'")
+    assert_refused(loop_model(loop={"i1": {"valueFrom": "$(inputs.i1 + 1"}}), "loop input 'i1'")
 
 
 def test_loop_default_must_match_parameter_type():
     for default in (5, -1):
-        loop = {"inputs": {"i1": {"output_source": "o1", "default": default}}}
-        validate_workflow_loops(yaml_to_model(loop_step_yaml(loop=loop)), True)
+        validate_workflow_loops(loop_model(loop={"i1": {"outputSource": "o1", "default": default}}), True)
     wrong_defaults: list[Any] = ["five", 1.5, True]
     for wrong_default in wrong_defaults:
-        loop = {"inputs": {"i1": {"output_source": "o1", "default": wrong_default}}}
-        assert_refused(yaml_to_model(loop_step_yaml(loop=loop)), "of loop input 'i1' is not a valid integer value")
+        assert_refused(
+            loop_model(loop={"i1": {"outputSource": "o1", "default": wrong_default}}),
+            "of loop input 'i1' is not a valid integer value",
+        )
 
 
 def test_loop_default_for_dataset_input_refused():
-    loop = {"inputs": {"i1": {"output_source": "o1", "default": 5}}}
-    workflow = yaml_to_model(loop_step_yaml(loop=loop, body=COLLECTION_BODY))
+    workflow = loop_model(loop={"i1": {"outputSource": "o1", "default": 5}}, body=COLLECTION_BODY)
     assert_refused(workflow, "a default for loop input 'i1', a dataset or collection input, is not supported")
 
 
 def test_map_over_loop_step_refused():
-    workflow = yaml_to_model(
-        loop_step_yaml(input_type="data_collection_input", input_tool_inputs={"collection_type": "list"})
-    )
-    assert_refused(workflow, "mapping over a loop step is not supported")
+    assert_refused(loop_model(input_type=COLLECTION_INPUT), "mapping over a loop step is not supported")
 
 
 def test_map_over_subworkflow_containing_loop_refused():
-    inner = loop_step_yaml()
-    workflow = yaml_to_model(
-        {
-            "steps": [
-                {"type": "data_collection_input", "label": "i1", "tool_inputs": {"collection_type": "list"}},
-                {
-                    "type": "subworkflow",
-                    "label": "outer",
-                    "subworkflow": inner,
-                    "inputs": {
-                        "i1": {
-                            "connections": [{"@output_step": 0, "output_name": "output", "@input_subworkflow_step": 0}]
-                        }
-                    },
-                },
-            ]
-        }
-    )
+    workflow = format2_to_model(f"""
+class: GalaxyWorkflow
+inputs:
+  i1: {COLLECTION_INPUT}
+steps:
+  outer:
+    in:
+      i1: i1
+    run:
+{indent(loop_workflow(), " " * 6)}
+""")
     assert_refused(workflow, "mapping over a subworkflow that contains a loop is not supported")
 
 
-def nested_loops(depth: int) -> dict[str, Any]:
-    body: Any = ADD_ONE_BODY
+def nested_loops(depth: int) -> str:
+    body = ADD_ONE_BODY
     for _ in range(depth):
-        body = loop_step_yaml(body=body)
-        # The loop's output, so that an outer loop can feed it back.
-        body["steps"][1]["workflow_outputs"] = [{"output_name": "o1", "label": "o1"}]
+        body = loop_workflow(body=body)
     return body
 
 
 def test_loop_nesting_depth():
-    validate_workflow_loops(yaml_to_model(nested_loops(4)), True)
-    assert_refused(yaml_to_model(nested_loops(5)), "nested at most 4 deep")
+    validate_workflow_loops(format2_to_model(nested_loops(4)), True)
+    assert_refused(format2_to_model(nested_loops(5)), "nested at most 4 deep")
 
 
 def test_copy_invocation_request_restarts_inner_loop():
-    workflow = yaml_to_model(nested_loops(2))
+    workflow = format2_to_model(nested_loops(2))
     outer_step = workflow.steps[1]
+    assert outer_step.subworkflow
     inner_step = outer_step.subworkflow.steps[1]
     template = model.WorkflowInvocation()
     template.history = model.History()
@@ -333,18 +357,6 @@ def test_copy_invocation_request_restarts_inner_loop():
     assert inner_copy.state == model.WorkflowInvocation.states.NEW
 
 
-COLLECTION_BODY = """
-steps:
-  - type: data_collection_input
-    label: i1
-    tool_inputs: {collection_type: list}
-  - type: tool
-    tool_id: __SORTLIST__
-    workflow_outputs:
-      - {output_name: output, label: o1}
-"""
-
-
 def _list(identifiers: list[str]) -> model.HistoryDatasetCollectionAssociation:
     collection = model.DatasetCollection(collection_type="list")
     for identifier in identifiers:
@@ -354,7 +366,7 @@ def _list(identifiers: list[str]) -> model.HistoryDatasetCollectionAssociation:
 
 
 def _loop_step(body: str = ADD_ONE_BODY, loop: dict[str, Any] | None = None) -> tuple[model.WorkflowStep, WorkflowLoop]:
-    step = yaml_to_model(loop_step_yaml(body=body, loop=loop)).steps[1]
+    step = loop_model(body=body, loop=loop).steps[1]
     return step, parse_loop(step.loop)
 
 
@@ -363,31 +375,34 @@ def _no_value_from(expression: str, inputs: dict[str, Any], value: Any) -> Any:
 
 
 def _next_inputs(
-    rule: dict[str, Any], previous_inputs: dict[str, Any], previous_outputs: dict[str, Any], evaluate=_no_value_from
+    rule: dict[str, Any] | str,
+    previous_inputs: dict[str, Any],
+    previous_outputs: dict[str, Any],
+    evaluate=_no_value_from,
 ):
-    step, loop = _loop_step(loop={"inputs": {"i1": rule}})
+    step, loop = _loop_step(loop={"i1": rule})
     return next_iteration_inputs(step, loop, previous_inputs, previous_outputs, evaluate)
 
 
 def test_next_iteration_inputs_feed_back_looped_inputs_only():
-    assert _next_inputs({"output_source": "o1"}, {"i1": 1, "i2": 5}, {"o1": 2}) == {"i1": 2, "i2": 5}
+    assert _next_inputs("o1", {"i1": 1, "i2": 5}, {"o1": 2}) == {"i1": 2, "i2": 5}
 
 
 def test_next_iteration_inputs_pass_skipped_output_on():
-    assert _next_inputs({"output_source": "o1"}, {"i1": 1}, {"o1": NO_REPLACEMENT})["i1"] is NO_REPLACEMENT
+    assert _next_inputs("o1", {"i1": 1}, {"o1": NO_REPLACEMENT})["i1"] is NO_REPLACEMENT
 
 
 def test_next_iteration_inputs_missing_output_fails():
     with pytest.raises(modules.FailWorkflowEvaluation) as exc_info:
-        _next_inputs({"output_source": "o1"}, {"i1": 1}, {})
+        _next_inputs("o1", {"i1": 1}, {})
     assert exc_info.value.why.reason == FailureReason.output_not_found
 
 
 def test_default_replaces_null_or_skipped_feedback(tmp_path):
     skipped = expression_json_hda(tmp_path / "skipped.json", "null")
     for fed_back in (None, NO_REPLACEMENT, skipped):
-        assert _next_inputs({"output_source": "o1", "default": 5}, {"i1": 1}, {"o1": fed_back})["i1"] == 5
-    assert _next_inputs({"output_source": "o1", "default": 5}, {"i1": 1}, {"o1": 0})["i1"] == 0
+        assert _next_inputs({"outputSource": "o1", "default": 5}, {"i1": 1}, {"o1": fed_back})["i1"] == 5
+    assert _next_inputs({"outputSource": "o1", "default": 5}, {"i1": 1}, {"o1": 0})["i1"] == 0
 
 
 def test_value_from_sees_previous_inputs_and_value_after_default():
@@ -397,7 +412,7 @@ def test_value_from_sees_previous_inputs_and_value_after_default():
         calls.append((expression, inputs, value))
         return 42
 
-    rule = {"output_source": "o1", "default": 5, "value_from": "$(self + inputs.i1)"}
+    rule = {"outputSource": "o1", "default": 5, "valueFrom": "$(self + inputs.i1)"}
     assert _next_inputs(rule, {"i1": 1, "i2": 7}, {"o1": None}, evaluate)["i1"] == 42
     # CWL v1.3 LoopInput: default first, then valueFrom with self and the previous iteration's inputs.
     assert calls == [("$(self + inputs.i1)", {"i1": 1, "i2": 7}, 5)]
@@ -410,7 +425,7 @@ def test_value_from_without_output_source_gets_null_self():
         calls.append(value)
         return 2
 
-    assert _next_inputs({"value_from": "$(inputs.i1 + 1)"}, {"i1": 1}, {}, evaluate)["i1"] == 2
+    assert _next_inputs({"valueFrom": "$(inputs.i1 + 1)"}, {"i1": 1}, {}, evaluate)["i1"] == 2
     assert calls == [None]
 
 
@@ -461,11 +476,7 @@ def test_skipped_feedback_is_not_checked():
 
 def test_run_request_refuses_collection_mapping_over_loop_step():
     # The connected input expects a list, as does the loop body, so the workflow saves.
-    workflow = yaml_to_model(
-        loop_step_yaml(
-            body=COLLECTION_BODY, input_type="data_collection_input", input_tool_inputs={"collection_type": "list"}
-        )
-    )
+    workflow = loop_model(body=COLLECTION_BODY, input_type=COLLECTION_INPUT)
     validate_workflow_loops(workflow, True)
     nested = model.DatasetCollection(collection_type="list:list")
     model.DatasetCollectionElement(collection=nested, element=_list(["a"]).collection, element_identifier="outer")
@@ -476,67 +487,76 @@ def test_run_request_refuses_collection_mapping_over_loop_step():
     validate_loop_request(workflow, {input_step.id: _list(["a"])})
 
 
-TWO_OUTPUT_BODY = ADD_ONE_BODY + """  - type: tool
-    tool_id: expression_add_int
-    workflow_outputs:
-      - {output_name: sum, label: o2}
-"""
+def _body_with_outputs(count: int) -> str:
+    """A body whose outputs o1 to o<count> each add 1 to i1."""
+    outputs = "".join(f"  o{n}:\n    outputSource: add{n}/sum\n" for n in range(1, count + 1))
+    steps = "".join(f"  add{n}:\n    tool_id: expression_add_int\n    in:\n      a: i1\n" for n in range(1, count + 1))
+    return f"""
+class: GalaxyWorkflow
+inputs:
+  i1: int
+outputs:
+{outputs}steps:
+{steps}"""
 
 
-def _two_source_loop(rule: dict[str, Any]) -> model.Workflow:
-    return yaml_to_model(loop_step_yaml(loop={"inputs": {"i1": rule}}, body=TWO_OUTPUT_BODY))
+TWO_OUTPUT_BODY = _body_with_outputs(2)
+THREE_OUTPUT_BODY = _body_with_outputs(3)
+
+
+def _two_source_loop(rule: Any) -> model.Workflow:
+    return loop_model(loop={"i1": rule}, body=TWO_OUTPUT_BODY)
 
 
 def test_list_output_source_with_pick_value():
     for pick_value in ("first_non_null", "the_only_non_null"):
-        validate_workflow_loops(_two_source_loop({"output_source": ["o1", "o2"], "pick_value": pick_value}), True)
-    rule = {"output_source": ["o1", "o2"], "link_merge": "merge_nested", "pick_value": "first_non_null"}
+        validate_workflow_loops(_two_source_loop({"outputSource": ["o1", "o2"], "pickValue": pick_value}), True)
+    rule = {"outputSource": ["o1", "o2"], "linkMerge": "merge_nested", "pickValue": "first_non_null"}
     validate_workflow_loops(_two_source_loop(rule), True)
 
 
 @pytest.mark.parametrize(
     "rule,message",
     [
-        ({"output_source": ["o1", "missing"], "pick_value": "first_non_null"}, "'missing', which is not an output"),
-        ({"output_source": ["o1", "o2"]}, "several outputs to feed it from need pickValue (pick_value)"),
+        ({"outputSource": ["o1", "missing"], "pickValue": "first_non_null"}, "'missing', which is not an output"),
+        (["o1", "o2"], "several outputs to feed it from need pickValue (pick_value)"),
         (
-            {"output_source": ["o1", "o2"], "pick_value": "all_non_null"},
+            {"outputSource": ["o1", "o2"], "pickValue": "all_non_null"},
             "several outputs to feed it from need pickValue (pick_value)",
         ),
         (
-            {"output_source": ["o1", "o2"], "link_merge": "merge_flattened", "pick_value": "first_non_null"},
+            {"outputSource": ["o1", "o2"], "linkMerge": "merge_flattened", "pickValue": "first_non_null"},
             "linkMerge (link_merge) 'merge_flattened' is not supported yet",
         ),
         (
-            {"output_source": "o1", "link_merge": "merge_nested"},
+            {"outputSource": "o1", "linkMerge": "merge_nested"},
             "linkMerge (link_merge) and pickValue (pick_value) need a list of outputs to feed it from",
         ),
         (
-            {"output_source": "o1", "pick_value": "first_non_null"},
+            {"outputSource": "o1", "pickValue": "first_non_null"},
             "linkMerge (link_merge) and pickValue (pick_value) need a list of outputs to feed it from",
         ),
-        ({"output_source": ["o1", "o2"], "pick_value": "last_non_null"}, "Invalid loop definition"),
         (
-            {"output_source": ["o1"], "pick_value": "first_non_null"},
+            {"outputSource": ["o1"], "pickValue": "first_non_null"},
             "a list of outputs to feed it from needs two or more",
         ),
-        ({"output_source": [], "pick_value": "first_non_null"}, "a list of outputs to feed it from needs two or more"),
+        ({"outputSource": [], "pickValue": "first_non_null"}, "a list of outputs to feed it from needs two or more"),
     ],
 )
 def test_list_output_source_refused(rule, message):
     assert_refused(_two_source_loop(rule), message)
 
 
-THREE_OUTPUT_BODY = TWO_OUTPUT_BODY + """  - type: tool
-    tool_id: expression_add_int
-    workflow_outputs:
-      - {output_name: sum, label: o3}
-"""
+def test_unknown_pick_value_refused():
+    # gxformat2 refuses an unknown pickValue in Format 2, so Galaxy's own check sees a native loop.
+    workflow = _two_source_loop({"outputSource": ["o1", "o2"], "pickValue": "first_non_null"})
+    workflow.steps[1].loop = {"inputs": {"i1": {"output_source": ["o1", "o2"], "pick_value": "last_non_null"}}}
+    assert_refused(workflow, "Invalid loop definition")
 
 
 def _picked(pick_value: str, previous_outputs: dict[str, Any], evaluate=_no_value_from, **rule_fields) -> Any:
-    rule = {"output_source": list(previous_outputs), "pick_value": pick_value, **rule_fields}
-    step, loop = _loop_step(body=THREE_OUTPUT_BODY, loop={"inputs": {"i1": rule}})
+    rule = {"outputSource": list(previous_outputs), "pickValue": pick_value, **rule_fields}
+    step, loop = _loop_step(body=THREE_OUTPUT_BODY, loop={"i1": rule})
     return next_iteration_inputs(step, loop, {"i1": 1}, previous_outputs, evaluate)["i1"]
 
 
@@ -562,7 +582,7 @@ def test_value_from_sees_the_picked_value():
         calls.append(value)
         return value + 1
 
-    assert _picked("first_non_null", {"o1": None, "o2": 7}, evaluate, value_from="$(self + 1)") == 8
+    assert _picked("first_non_null", {"o1": None, "o2": 7}, evaluate, valueFrom="$(self + 1)") == 8
     assert calls == [7]
 
 

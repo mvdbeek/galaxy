@@ -1,8 +1,13 @@
+import json
 from datetime import timedelta
 from functools import partial
-from typing import cast
+from typing import (
+    Any,
+    cast,
+)
 
 import yaml
+from gxformat2 import python_to_workflow
 from sqlalchemy import (
     delete,
     insert,
@@ -142,6 +147,58 @@ def yaml_to_model(has_dict, id_offset=100):
         workflow.steps.append(workflow_step)
 
     return workflow
+
+
+def format2_to_model(format2: str | dict[str, Any]) -> model.Workflow:
+    """Build the model of a Format 2 workflow.
+
+    The Format 2 workflow is converted to native with ``python_to_workflow``, the conversion the server
+    uses, but the native workflow becomes a model through a test-only step that reads steps, labels,
+    tool ids, input step state, ``when``, ``loop``, workflow outputs and connections, and drops
+    everything else, a step's ``in`` (input defaults) among it.
+    """
+    if isinstance(format2, str):
+        format2 = yaml.safe_load(format2)
+    native = python_to_workflow(format2, galaxy_interface=None, workflow_directory=None)
+    return yaml_to_model(_native_to_model_dict(native))
+
+
+def _native_to_model_dict(native: dict[str, Any]) -> dict[str, Any]:
+    """The description :func:`yaml_to_model` reads of a native workflow, in which step ids are order indexes."""
+    steps = []
+    for native_step in sorted(native["steps"].values(), key=lambda native_step: native_step["id"]):
+        step_type = native_step["type"]
+        step: dict[str, Any] = {"type": step_type, "label": native_step.get("label")}
+        if step_type == "tool":
+            step["tool_id"] = native_step["tool_id"]
+        elif step_type == "subworkflow":
+            step["subworkflow"] = _native_to_model_dict(native_step["subworkflow"])
+        else:
+            step["tool_inputs"] = json.loads(native_step["tool_state"])
+        if native_step.get("when") is not None:
+            step["when_expression"] = native_step["when"]
+        if native_step.get("loop") is not None:
+            step["loop"] = native_step["loop"]
+        step["workflow_outputs"] = [
+            {"output_name": output["output_name"], "label": output.get("label")}
+            for output in native_step.get("workflow_outputs", [])
+        ]
+        step["inputs"] = {
+            input_name: {
+                "connections": [
+                    {"@output_step": connection["id"], "output_name": connection["output_name"]}
+                    | (
+                        {"@input_subworkflow_step": connection["input_subworkflow_step_id"]}
+                        if "input_subworkflow_step_id" in connection
+                        else {}
+                    )
+                    for connection in connections
+                ]
+            }
+            for input_name, connections in native_step["input_connections"].items()
+        }
+        steps.append(step)
+    return {"steps": steps}
 
 
 def _dict_to_workflow_output(workflow_step, as_dict):
