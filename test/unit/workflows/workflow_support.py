@@ -122,6 +122,8 @@ def yaml_to_model(has_dict, id_offset=100):
                     if "default" in input_def:
                         step_input.default_value = input_def["default"]
                         step_input.default_value_set = True
+                    if "value_from" in input_def:
+                        step_input.value_from = input_def["value_from"]
                     connections = []
                     for conn_dict in input_def.get("connections", []):
                         conn = model.WorkflowStepConnection()
@@ -157,8 +159,8 @@ def format2_to_model(format2: str | dict[str, Any]) -> model.Workflow:
 
     The Format 2 workflow is converted to native with ``python_to_workflow``, the conversion the server
     uses, but the native workflow becomes a model through a test-only step that reads steps, labels,
-    tool ids, input step state, ``when``, ``loop``, workflow outputs and connections, and drops
-    everything else, a step's ``in`` (input defaults) among it.
+    tool ids, input step state, ``when``, ``loop``, workflow outputs, connections and the ``default``
+    and ``value_from`` of a step's ``in``, and drops everything else.
     """
     if isinstance(format2, str):
         format2 = yaml.safe_load(format2)
@@ -200,6 +202,9 @@ def _native_to_model_dict(native: dict[str, Any]) -> dict[str, Any]:
             }
             for input_name, connections in native_step["input_connections"].items()
         }
+        for input_name, step_in in (native_step.get("in") or {}).items():
+            step_input = step["inputs"].setdefault(input_name, {})
+            step_input.update({key: step_in[key] for key in ("default", "value_from") if key in step_in})
         steps.append(step)
     return {"steps": steps}
 

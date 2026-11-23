@@ -479,6 +479,9 @@ def evaluate_step_expressions(
     step: WorkflowStep,
     step_state: dict[str | None, Any],
     known_value_from_values: dict[str | None, Any] | None = None,
+    *,
+    evaluate_value_from: bool = True,
+    evaluate_when: bool = True,
 ) -> tuple[dict[str | None, Any], bool | None]:
     """Evaluate the ``value_from`` expressions of ``step``'s inputs, then its ``when`` expression.
 
@@ -488,15 +491,20 @@ def evaluate_step_expressions(
     values after ``value_from``. ``known_value_from_values`` holds results from an earlier
     scheduling pass, which are used instead of evaluating those expressions again. Returns the
     ``value_from`` results by input name and the ``when`` value, or ``None`` when the step has no
-    ``when``.
+    ``when``. A loop step evaluates its ``value_from`` once, without ``when``
+    (``evaluate_when=False``), and its ``when`` before each iteration on that iteration's
+    inputs, without ``value_from`` (``evaluate_value_from=False``).
     """
     known = known_value_from_values or {}
     value_from_expressions = {
         name: step_input.value_from
         for name in step_state
-        if name not in known and (step_input := step.inputs_by_name.get(name)) and step_input.value_from is not None
+        if evaluate_value_from
+        and name not in known
+        and (step_input := step.inputs_by_name.get(name))
+        and step_input.value_from is not None
     }
-    when_expression = step.when_expression
+    when_expression = step.when_expression if evaluate_when else None
     if not value_from_expressions and when_expression is None:
         return dict(known), None
 

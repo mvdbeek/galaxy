@@ -977,7 +977,12 @@ class WorkflowProgress:
         if collection_info:
             fail_unstarted_iteration(association)
             raise loop_failure(step, "Mapping over a loop step is not supported.")
-        first_inputs = self._loop_first_inputs(step)
+        try:
+            first_inputs = self._loop_first_inputs(trans, step, associations[0].subworkflow_invocation)
+        except modules.FailWorkflowEvaluation:
+            if len(associations) == 1:
+                fail_unstarted_iteration(association)
+            raise
         if len(associations) == 1:
             inputs = first_inputs
         else:
@@ -999,7 +1004,12 @@ class WorkflowProgress:
                     association.loop_outcome = LoopOutcome.SKIPPED
             if association.loop_outcome == LoopOutcome.SKIPPED:
                 invoker = self.subworkflow_invoker(
-                    trans, step, use_cached_job=use_cached_job, when_values=[False], subworkflow_invocation=iteration
+                    trans,
+                    step,
+                    use_cached_job=use_cached_job,
+                    when_values=[False],
+                    subworkflow_invocation=iteration,
+                    input_overrides=self._loop_input_overrides(step, loop, inputs),
                 )
                 invoker.invoke()
                 self.record_subworkflow_delays(invoker.progress)
@@ -1076,22 +1086,70 @@ class WorkflowProgress:
         association.loop_outcome = LoopOutcome.STOP
         self.set_step_outputs(invocation_step, outputs)
 
-    def _loop_first_inputs(self, step: "WorkflowStep") -> dict[str, Any]:
-        inputs = {}
+    def _loop_first_inputs(
+        self, trans: "WorkRequestContext", step: "WorkflowStep", first_iteration: WorkflowInvocation
+    ) -> dict[str, Any]:
+        """Return the input object of a loop step's first iteration.
+
+        As a CWL v1.3 step: connections, then the step's input defaults, then its input
+        ``value_from`` expressions, evaluated once for the first iteration (cwltool evaluates
+        them in ``WorkflowJob.try_make_job`` before ``WorkflowJobLoopStep`` runs the iterations).
+        The ``value_from`` results are recorded on the first iteration's invocation before it is
+        invoked, and later scheduling passes read them back instead of evaluating again.
+        """
+        assert step.subworkflow
+        inputs: dict[str, Any] = {}
         for connection in step.input_connections:
             subworkflow_input = connection.input_subworkflow_step
             is_data = connection.output_step.type != "parameter_input" and (
                 subworkflow_input is None or subworkflow_input.type != "parameter_input"
             )
             inputs[connection.input_name] = self.replacement_for_connection(connection, is_data=is_data)
+        input_steps = {input_step.label: input_step for input_step in step.subworkflow.input_steps}
+        step_inputs = {step_input.name: step_input for step_input in step.inputs if step_input.name}
+        for name in step_inputs.keys() - inputs.keys():
+            if name in input_steps:
+                default = modules.subworkflow_input_default(step, input_steps[name])
+            else:
+                # An input only the step's when reads; read raw, as for a step without a loop.
+                default = self.replacement_for_step_input_default(trans, step, name, is_data=False)
+            if default is not NO_REPLACEMENT:
+                inputs[name] = default
+        # Validation refuses a value_from on an input that is not an input of the subworkflow.
+        value_from_steps = {
+            name: input_steps[name] for name, step_input in step_inputs.items() if step_input.value_from is not None
+        }
+        if not value_from_steps:
+            return inputs
+        recorded = {
+            parameter.workflow_step_id: parameter.parameter_value for parameter in first_iteration.input_step_parameters
+        }
+        if all(input_step.id in recorded for input_step in value_from_steps.values()):
+            return {**inputs, **{name: recorded[input_step.id] for name, input_step in value_from_steps.items()}}
+        # The value_from expressions see every input of the step, null when it has no value.
+        step_state: dict[str | None, Any] = dict.fromkeys(step_inputs, NO_REPLACEMENT)
+        step_state.update(inputs.items())
+        replacements, _ = modules.evaluate_step_expressions(self, step, step_state, evaluate_when=False)
+        for name, input_step in value_from_steps.items():
+            value = replacements[name]
+            inputs[name] = value
+            first_iteration.add_input(value, step=input_step)
+        # Flushed, so that the inner input steps see the recorded inputs and don't record them again.
+        trans.sa_session.flush()
         return inputs
 
     def _loop_input_overrides(self, step: "WorkflowStep", loop: WorkflowLoop, inputs: dict[str, Any]) -> dict[int, Any]:
+        """Return what an iteration's subworkflow inputs receive in place of the step's connections and defaults.
+
+        Looped inputs get their value for the iteration, and inputs with a step ``value_from`` keep
+        the first iteration's result in every iteration.
+        """
         assert step.subworkflow
+        value_from_names = {step_input.name for step_input in step.inputs if step_input.value_from is not None}
         return {
             input_step.id: inputs[input_step.label]
             for input_step in step.subworkflow.input_steps
-            if input_step.label in loop.inputs and input_step.label in inputs
+            if (input_step.label in loop.inputs or input_step.label in value_from_names) and input_step.label in inputs
         }
 
     def _evaluate_loop_value_from(
@@ -1100,8 +1158,9 @@ class WorkflowProgress:
         return modules.evaluate_loop_value_from(self, step, expression, inputs, value)
 
     def _evaluate_loop_when(self, step: "WorkflowStep", inputs: dict[str, Any]) -> bool:
+        # The step's value_from was applied once, to the first iteration's inputs; never on fed-back values.
         step_state: dict[str | None, Any] = dict(inputs.items())
-        _, when_value = modules.evaluate_step_expressions(self, step, step_state)
+        _, when_value = modules.evaluate_step_expressions(self, step, step_state, evaluate_value_from=False)
         return bool(when_value)
 
     def _check_loop_iteration_settled(

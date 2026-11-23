@@ -2530,11 +2530,6 @@ class WorkflowContentsManager(UsesAnnotations):
             step.when_expression = step_dict["when"]
         if step_dict.get("loop") is not None:
             check_loops_enabled(trans.app.config.enable_beta_workflow_loop)
-            for input_name, input_dict in step_dict.get("in", {}).items():
-                if "value_from" in input_dict or "valueFrom" in input_dict:
-                    raise exceptions.RequestParameterInvalidException(
-                        f"A valueFrom (value_from) on input '{input_name}' of a loop step is not supported yet."
-                    )
             step.loop = parse_loop(step_dict["loop"]).model_dump(mode="json", exclude_none=True)
         if dry_run:
             # expunging doesn't cascade to the step's children, which may have followed it

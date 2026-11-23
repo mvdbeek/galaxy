@@ -8,6 +8,7 @@ The workflows are Format 2 and Galaxy converts them on upload. A test builds a n
 only where Format 2 cannot express what it tests.
 """
 
+import hashlib
 import json
 import os
 import zipfile
@@ -1200,15 +1201,20 @@ steps:
         ):
             workflow = self._two_branch_loop(rule, "$(inputs.a < 5)", "$(inputs.a >= 5)", "last_iteration")
             self._assert_refused(workflow, message)
-        # Native: gxformat2 refuses an unknown pickValue before Galaxy sees the workflow.
-        native = to_native(self._two_branch_loop("osmall", "$(inputs.a < 5)", "$(inputs.a >= 5)", "last_iteration"))
-        _step_by_label(native["steps"], "loop")["loop"]["inputs"]["i1"] = {
-            "output_source": ["osmall", "obig"],
-            "pick_value": "any_non_null",
-        }
-        response = self.workflow_populator.create_workflow_response(native)
-        self._assert_status_code_is(response, 400)
-        assert "Invalid loop definition" in response.json()["err_msg"]
+        # gxformat2 refuses an unknown pickValue or a native key in a Format 2 rule, naming the field.
+        for rule, message in (
+            (
+                "{outputSource: [osmall, obig], pickValue: any_non_null}",
+                "Step loop: loop input 'i1': pickValue is 'any_non_null'; it must be one of",
+            ),
+            (
+                "{outputSource: osmall, pick_value: first_non_null}",
+                "Step loop: loop input 'i1': unknown key 'pick_value' (Format 2 spells it 'pickValue')",
+            ),
+        ):
+            self._assert_refused(
+                self._two_branch_loop(rule, "$(inputs.a < 5)", "$(inputs.a >= 5)", "last_iteration"), message
+            )
 
     def test_loop_fail_loop_when_exception(self):
         invocation = self._run_failing(
@@ -1545,19 +1551,367 @@ steps:
         self._assert_status_code_is(response, 400)
         assert "mapping over a loop step is not supported" in response.json()["err_msg"]
 
-    def test_validate_loop_fail_step_input_default_and_value_from(self):
-        workflow = single_loop_workflow("$(inputs.i1 < 10)")
-        with_default = workflow.replace(
-            "    in:\n      i1: i1\n", "    in:\n      i1:\n        source: i1\n        default: 5\n"
+    def test_loop_default_stepinput(self):
+        # The step input's default is the first iteration's i1, which the loop's valueFrom then counts up:
+        # i1 = 5, 10, 15, then 20 stops. CWL picks the non-null values; none is null here.
+        workflow = f"""
+class: GalaxyWorkflow
+outputs:
+  o1:
+    outputSource: loop/o1
+steps:
+  loop:
+    in:
+      i1:
+        default: 5
+    when: $(inputs.i1 < 20)
+    loop:
+      i1:
+        valueFrom: $(inputs.i1 + 5)
+    outputMethod: all_iterations
+    run:
+{indent(BIG_VALUES_BODY, " " * 6)}
+"""
+        summary = self._run(workflow, {})
+        assert self._output_list(summary, "o1") == ("list", [8, 13, 18])
+
+    def _file_contents_loop(self, contents_rule: str = "") -> str:
+        # CWL builds a File from valueFrom; Galaxy has no File values, so valueFrom makes its contents,
+        # a text, and gx_text writes it to a dataset. counter is no input of the CWL tool, but a
+        # Galaxy loop only feeds back inputs of the subworkflow. contents gets a default because a
+        # valueFrom alone does not satisfy a required subworkflow input; the valueFrom ignores it.
+        return f"""
+class: GalaxyWorkflow
+inputs:
+  limit: int
+outputs:
+  result:
+    outputSource: step1/result
+steps:
+  step1:
+    in:
+      counter:
+        default: 0
+      limit: limit
+      contents:
+        default: ""
+        valueFrom: "$('first,' + inputs.counter)"
+    when: $(inputs.counter < inputs.limit)
+    loop:
+      counter:
+        valueFrom: $(inputs.counter + 1)
+{contents_rule}
+    outputMethod: all_iterations
+    run:
+      class: GalaxyWorkflow
+      inputs:
+        counter: int
+        contents: text
+      outputs:
+        result:
+          outputSource: write/output
+      steps:
+        write:
+          tool_id: gx_text
+          in:
+            parameter: contents
+"""
+
+    def _file_results(self, summary: RunJobsSummary) -> list[str]:
+        """The CWL outputEval of each iteration's file: its contents, then its sha1 checksum."""
+        _, contents = self._output_list(summary, "result")
+        return [f"{content}-sha1${hashlib.sha1(str(content).encode()).hexdigest()}" for content in contents]
+
+    def test_loop_and_value_from(self):
+        # The step input's valueFrom applies to the first iteration's inputs, with counter 0: every
+        # iteration sees "first,0", although counter counts up. Evaluating it again on those inputs
+        # would give the same value; test_loop_step_input_value_from_on_constant_input catches that.
+        summary = self._run(self._file_contents_loop(), {"limit": {"value": 5, "type": "raw"}})
+        assert self._file_results(summary) == ["first,0-sha1$e445e7ebf0b1e19e5eb7f3e8e4d86f5424c4b103"] * 5
+        assert self._outcomes(summary.invocation_id, "step1") == ["continue"] * 4 + ["stop"]
+
+    def test_loop_value_from_2(self):
+        # loop_value_from-2: the step input's valueFrom makes the first iteration's contents, the loop's
+        # valueFrom those of the next iterations from the previous iteration's counter.
+        contents_rule = "      contents:\n        valueFrom: \"$('first,' + (inputs.counter + 1))\""
+        summary = self._run(self._file_contents_loop(contents_rule), {"limit": {"value": 5, "type": "raw"}})
+        assert self._file_results(summary) == [
+            "first,0-sha1$e445e7ebf0b1e19e5eb7f3e8e4d86f5424c4b103",
+            "first,1-sha1$c2ee1cb0abf988529ae1d67c5a6798a9db9e133a",
+            "first,2-sha1$7663c0076cdf1dbe14373237e8c2eea8735b04f2",
+            "first,3-sha1$83b77de68c3c6cce92a381adc9159d6e59332545",
+            "first,4-sha1$eb74efd51e4399144f465534f4077f515d996d57",
+        ]
+
+    def test_loop_when_reads_default_only_input(self):
+        # limit has only a default on the step and is no input of the body; the when reads it.
+        workflow = f"""
+class: GalaxyWorkflow
+inputs:
+  i1: int
+outputs:
+  o1:
+    outputSource: loop/o1
+steps:
+  loop:
+    in:
+      i1: i1
+      limit:
+        default: 7
+    when: $(inputs.i1 < inputs.limit)
+    loop:
+      i1: o1
+    run:
+{indent(ADD_ONE_BODY, " " * 6)}
+"""
+        summary = self._run(workflow, {"i1": {"value": 1, "type": "raw"}})
+        assert self._output_value(summary, "o1") == 7
+        assert len(self._iterations(summary.invocation_id)) == 6
+
+    def _default_and_feedback_loop(self, output_method: str) -> str:
+        return f"""
+class: GalaxyWorkflow
+outputs:
+  o1:
+    outputSource: loop/o1
+steps:
+  loop:
+    in:
+      i1:
+        default: 5
+    when: $(inputs.i1 < 10)
+    loop:
+      i1: o1
+    outputMethod: {output_method}
+    run:
+{indent(ADD_ONE_BODY, " " * 6)}
+"""
+
+    def test_loop_step_input_default_and_feedback(self):
+        # i1 starts from the step's default 5 and is then fed back: 5, 6, 7, 8, 9, then 10 stops.
+        summary = self._run(self._default_and_feedback_loop("last_iteration"), {})
+        assert self._output_value(summary, "o1") == 10
+        assert len(self._iterations(summary.invocation_id)) == 5
+
+    def test_loop_step_input_default_and_feedback_all_iterations(self):
+        summary = self._run(self._default_and_feedback_loop("all_iterations"), {})
+        assert self._output_list(summary, "o1") == ("list", [6, 7, 8, 9, 10])
+
+    def test_loop_step_input_value_from_on_looped_input(self):
+        # The valueFrom applies once, to the connected 1: i1 = 11, then fed back 12, 13, 14, and 15 stops.
+        # Applied to each fed-back value it would give 11 -> 22 after one iteration; evaluated on
+        # the connection again, 11 in every iteration until the limit.
+        workflow = f"""
+class: GalaxyWorkflow
+inputs:
+  i1: int
+outputs:
+  o1:
+    outputSource: loop/o1
+steps:
+  loop:
+    in:
+      i1:
+        source: i1
+        valueFrom: $(self + 10)
+    when: $(inputs.i1 < 15)
+    loop:
+      i1: o1
+    run:
+{indent(ADD_ONE_BODY, " " * 6)}
+"""
+        summary = self._run(workflow, {"i1": {"value": 1, "type": "raw"}})
+        assert self._output_value(summary, "o1") == 15
+        assert len(self._iterations(summary.invocation_id)) == 4
+        format2 = self.workflow_populator.download_workflow(summary.workflow_id, style="format2")
+        assert _format2_step(format2, "loop")["in"]["i1"] == {"source": "i1", "valueFrom": "$(self + 10)"}
+
+    def test_loop_step_input_value_from_on_constant_input(self):
+        # i2 has no feedback rule: its valueFrom, a random number, is evaluated once and every
+        # iteration adds the same i2. The iterations run over several scheduling passes, so an
+        # evaluation per pass or per iteration would give the iterations different values.
+        workflow = f"""
+class: GalaxyWorkflow
+inputs:
+  i1: int
+outputs:
+  o1:
+    outputSource: loop/o1
+steps:
+  loop:
+    in:
+      i1: i1
+      i2:
+        default: 0
+        valueFrom: $(self + 1 + Math.floor(Math.random() * 1000000))
+    when: $(inputs.i1 < 3 * inputs.i2)
+    loop:
+      i1: o1
+    run:
+{indent(ADD_TWO_BODY, " " * 6)}
+"""
+        summary = self._run(workflow, {"i1": {"value": 1, "type": "raw"}})
+        iterations = [
+            self.workflow_populator.get_invocation(iteration["subworkflow_invocation_id"])
+            for iteration in self._iterations(summary.invocation_id)
+        ]
+        i2_values = {iteration["output_values"]["o2"] for iteration in iterations}
+        assert len(i2_values) == 1, i2_values
+        (i2,) = i2_values
+        assert len(iterations) == 3
+        assert self._output_value(summary, "o1") == 1 + 3 * i2
+
+    def test_loop_step_input_value_from_throws(self):
+        # The valueFrom fails before the first test, as a when that throws does.
+        workflow = single_loop_workflow("$(inputs.i1 < 10)").replace(
+            "    in:\n      i1: i1\n",
+            "    in:\n      i1:\n        source: i1\n        valueFrom: '${ throw new Error(\"failed\"); }'\n",
         )
-        assert "default: 5" in with_default
-        self._assert_refused(with_default, "of a loop step is not supported yet")
-        # Native: gxformat2 does not carry a valueFrom on a step input to Galaxy yet.
-        native = to_native(workflow)
-        _step_by_label(native["steps"], "loop")["in"] = {"i1": {"valueFrom": "$(inputs.i1 + 1)"}}
-        response = self.workflow_populator.create_workflow_response(native)
-        self._assert_status_code_is(response, 400)
-        assert "of a loop step is not supported yet" in response.json()["err_msg"]
+        assert "valueFrom" in workflow
+        invocation = self._run_failing(workflow, {"i1": {"value": 1, "type": "raw"}})
+        assert invocation["messages"][0]["reason"] == "expression_evaluation_failed"
+        assert invocation["messages"][0]["details"] == "value_from of step input 'i1' failed"
+        assert self._outcomes(invocation["id"]) == ["failed"]
+        assert self._iteration_states(invocation["id"]) == ["failed"]
+
+    def test_loop_step_input_value_from_makes_first_when_false(self):
+        # i1 = 1 + 100 fails the first test: no iteration runs, the outputs are skipped.
+        workflow = single_loop_workflow("$(inputs.i1 < 10)", output_method="all_iterations").replace(
+            "    in:\n      i1: i1\n", "    in:\n      i1:\n        source: i1\n        valueFrom: $(self + 100)\n"
+        )
+        assert "valueFrom" in workflow
+        summary = self._run(workflow, {"i1": {"value": 1, "type": "raw"}})
+        assert self._outcomes(summary.invocation_id) == ["skipped"]
+        assert self._output_list(summary, "o1") == ("list", [])
+        body_jobs = self.dataset_populator.history_jobs_for_tool(summary.history_id, "expression_add_int")
+        assert [job["state"] for job in body_jobs] == ["skipped"]
+
+    def test_loop_step_input_value_from_on_inner_loop(self):
+        # The inner loop's valueFrom gives its i1 10 * i2 once in each outer iteration; the inner
+        # loop then counts it up twice. Evaluated once for all outer iterations, every list element
+        # would be 12; applied per inner iteration, the inner loop would not end.
+        workflow = """
+class: GalaxyWorkflow
+inputs:
+  i1: int
+  i2: int
+outputs:
+  o1:
+    outputSource: loop1/o1
+steps:
+  loop1:
+    in:
+      i1: i1
+      i2: i2
+    when: $(inputs.i2 < 4)
+    loop:
+      i2:
+        valueFrom: $(inputs.i2 + 1)
+    outputMethod: all_iterations
+    run:
+      class: GalaxyWorkflow
+      inputs:
+        i1: int
+        i2: int
+      outputs:
+        o1:
+          outputSource: loop2/o1
+      steps:
+        loop2:
+          in:
+            i1:
+              source: i1
+              valueFrom: $(inputs.i2 * 10)
+            i2: i2
+          when: $(inputs.i1 < inputs.i2 * 10 + 2)
+          loop:
+            i1: o1
+          run:
+            class: GalaxyWorkflow
+            inputs:
+              i1: int
+              i2: int
+            outputs:
+              o1:
+                outputSource: add/sum
+            steps:
+              add:
+                tool_id: expression_add_int
+                in:
+                  a: i1
+"""
+        summary = self._run(workflow, {"i1": {"value": 1, "type": "raw"}, "i2": {"value": 1, "type": "raw"}})
+        assert self._output_list(summary, "o1") == ("list", [12, 22, 32])
+        outer_iterations = self._iterations(summary.invocation_id, "loop1")
+        assert [
+            len(self._iterations(iteration["subworkflow_invocation_id"], "loop2")) for iteration in outer_iterations
+        ] == [2, 2, 2]
+
+    def test_validate_loop_fail_step_input_on_data(self):
+        # A default or a valueFrom on a dataset input of the loop step is not supported.
+        data_body = """
+class: GalaxyWorkflow
+inputs:
+  i1: int
+  d: data
+outputs:
+  o1:
+    outputSource: add/sum
+steps:
+  add:
+    tool_id: expression_add_int
+    in:
+      a: i1
+"""
+        for step_input, message in (
+            (
+                "d:\n  default:\n    class: File\n    location: https://example.org/1.bed",
+                "a default on input 'd' of a loop step, a dataset or collection input, is not supported",
+            ),
+            (
+                "d:\n  source: d\n  valueFrom: $(self)",
+                "valueFrom (value_from) is supported on parameter inputs only, not on data or collection inputs",
+            ),
+        ):
+            workflow = f"""
+class: GalaxyWorkflow
+inputs:
+  i1: int
+  d: data
+steps:
+  loop:
+    in:
+      i1: i1
+{indent(step_input, " " * 6)}
+    when: $(inputs.i1 < 10)
+    loop:
+      i1: o1
+    run:
+{indent(data_body, " " * 6)}
+"""
+            self._assert_refused(workflow, message)
+
+    def test_validate_loop_fail_value_from_on_when_only_input(self):
+        workflow = f"""
+class: GalaxyWorkflow
+inputs:
+  i1: int
+steps:
+  loop:
+    in:
+      i1: i1
+      limit:
+        default: 1
+        valueFrom: $(self + 9)
+    when: $(inputs.i1 < inputs.limit)
+    loop:
+      i1: o1
+    run:
+{indent(ADD_ONE_BODY, " " * 6)}
+"""
+        self._assert_refused(
+            workflow, "a valueFrom (value_from) on input 'limit' of a loop step, which is not an input"
+        )
 
     def _run_sleeping_loop(self, output_method: str = "last_iteration") -> RunJobsSummary:
         workflow = f"""

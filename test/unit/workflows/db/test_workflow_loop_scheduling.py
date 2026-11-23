@@ -305,6 +305,71 @@ def test_recorded_loop_inputs_read_back(session):
     }
 
 
+def _value_from_loop(session: Session) -> tuple[m.WorkflowStep, m.WorkflowInvocation, m.WorkflowInvocation]:
+    """A loop step whose unconnected input i2 has a step default and a value_from, and its first iteration."""
+    history = m.History(user=m.User(email=f"{uuid4()}@example.org", password="password"))
+    workflow = m.Workflow()
+    loop_step = m.WorkflowStep()
+    loop_step.order_index = 0
+    loop_step.type = "subworkflow"
+    loop_step.subworkflow = m.Workflow()
+    workflow.steps.append(loop_step)
+    input_step = m.WorkflowStep()
+    input_step.order_index = 0
+    input_step.type = "parameter_input"
+    input_step.label = "i2"
+    input_step.tool_inputs = {"parameter_type": "integer", "optional": False}
+    loop_step.subworkflow.steps.append(input_step)
+    step_input = loop_step.get_or_add_input("i2")
+    default: Any = 1
+    step_input.default_value = default
+    step_input.default_value_set = True
+    value_from: Any = "$(self + 1)"
+    step_input.value_from = value_from
+    invocation = m.WorkflowInvocation()
+    invocation.workflow = workflow
+    invocation.history = history
+    invocation.state = InvocationState.READY.value
+    first_iteration = m.WorkflowInvocation()
+    first_iteration.workflow = loop_step.subworkflow
+    first_iteration.history = history
+    first_iteration.state = InvocationState.NEW.value
+    invocation.attach_subworkflow_invocation_for_step(loop_step, first_iteration).iteration = 0
+    session.add(invocation)
+    session.commit()
+    return loop_step, invocation, first_iteration
+
+
+def test_loop_step_value_from_is_evaluated_once_and_read_back(session, monkeypatch):
+    loop_step, invocation, first_iteration = _value_from_loop(session)
+    calls = []
+
+    def evaluate_step_expressions(progress, step, step_state, known_value_from_values=None, **kwds):
+        calls.append((dict(step_state), kwds))
+        return {"i2": step_state["i2"] + 1}, None
+
+    monkeypatch.setattr(modules, "evaluate_step_expressions", evaluate_step_expressions)
+    trans = cast(Any, Bunch(sa_session=session))
+    first_pass = WorkflowProgress(invocation, {}, cast(ModuleInjector, None), {})
+    assert first_pass._loop_first_inputs(trans, loop_step, first_iteration) == {"i2": 2}
+    # The step's default is self, and the loop's when is not evaluated with the value_from.
+    assert calls == [({"i2": 1}, {"evaluate_when": False})]
+    session.commit()
+    session.expire_all()
+
+    # A later scheduling pass reads the result back instead of evaluating again.
+    later_pass = WorkflowProgress(invocation, {}, cast(ModuleInjector, None), {})
+    assert later_pass._loop_first_inputs(trans, loop_step, first_iteration) == {"i2": 2}
+    assert len(calls) == 1
+    assert loop_step.subworkflow
+    input_step = loop_step.subworkflow.steps[0]
+    assert [
+        (parameter.workflow_step_id, parameter.parameter_value) for parameter in first_iteration.input_step_parameters
+    ] == [(input_step.id, 2)]
+    # Recorded before the first iteration runs, so its input step does not record the input again.
+    assert first_iteration.has_input_for_step(input_step.id)
+
+
 class _ProgressWithoutOutputs:
     def get_replacement_workflow_output(self, workflow_output):
         raise KeyError(workflow_output.output_name)

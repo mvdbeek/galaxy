@@ -68,8 +68,12 @@ def loop_workflow(
     body: str = ADD_ONE_BODY,
     input_type: str = "int",
     output_method: str | None = None,
+    step_in: str = "i1: i1",
 ) -> str:
-    """A Format 2 workflow whose step ``loop`` runs ``body`` in a loop; by default o1 feeds i1."""
+    """A Format 2 workflow whose step ``loop`` runs ``body`` in a loop; by default o1 feeds i1.
+
+    ``step_in`` is the Format 2 ``in`` of the loop step.
+    """
     fields: dict[str, Any] = {"loop": loop if loop is not None else {"i1": "o1"}}
     if when is not None:
         fields["when"] = when
@@ -86,7 +90,7 @@ outputs:
 steps:
   loop:
     in:
-      i1: i1
+{indent(step_in, " " * 6)}
 {indent(step_fields, " " * 4)}
     run:
 {indent(body, " " * 6)}
@@ -119,21 +123,42 @@ def test_loop_refused_when_feature_is_off():
     assert "workflow loops are not enabled" in str(exc_info.value)
 
 
-def test_loop_step_input_default_refused():
-    workflow = loop_model()
-    step_input = workflow.steps[1].inputs[0]
-    # The column is typed bytes, it holds any JSON value.
-    default: Any = 5
-    step_input.default_value = default
-    step_input.default_value_set = True
-    assert_refused(workflow, "a default or valueFrom (value_from) on input 'i1' of a loop step is not supported yet")
+def test_loop_step_input_default_and_value_from():
+    # CWL v1.3: evaluated once, for the first iteration.
+    workflow = loop_model(step_in="i1:\n  default: 5\n  valueFrom: $(self + 1)")
+    step_input = workflow.steps[1].inputs_by_name["i1"]
+    assert (step_input.default_value, step_input.value_from) == (5, "$(self + 1)")
+    validate_workflow_loops(workflow, True)
 
 
-def test_loop_step_input_value_from_refused():
-    workflow = loop_model()
-    value_from: Any = "$(inputs.i1 + 1)"
-    workflow.steps[1].inputs[0].value_from = value_from
-    assert_refused(workflow, "a default or valueFrom (value_from) on input 'i1' of a loop step is not supported yet")
+def test_loop_step_input_default_on_dataset_input_refused():
+    workflow = loop_model(
+        step_in="i1:\n  default:\n    class: File\n    location: https://example.org/1.bed",
+        body=COLLECTION_BODY,
+        when="$(true)",
+    )
+    assert_refused(workflow, "a default on input 'i1' of a loop step, a dataset or collection input, is not supported")
+
+
+def test_loop_step_input_value_from_on_input_not_of_subworkflow_refused():
+    workflow = loop_model(
+        step_in="i1: i1\nlimit:\n  default: 1\n  valueFrom: $(self + 9)", when="$(inputs.i1 < inputs.limit)"
+    )
+    assert_refused(
+        workflow,
+        "a valueFrom (value_from) on input 'limit' of a loop step, which is not an input of the subworkflow, "
+        "is not supported yet",
+    )
+
+
+def test_loop_when_may_use_inputs_with_a_default_or_value_from():
+    for step_in in ("i1: i1\ni2:\n  default: 3", "i1: i1\ni2:\n  valueFrom: $(3)"):
+        validate_workflow_loops(loop_model(step_in=step_in, when="$(inputs.i1 < inputs.i2)"), True)
+    # A null default leaves the input without a value.
+    assert_refused(
+        loop_model(step_in="i1: i1\ni2:\n  default: null", when="$(inputs.i1 < inputs.i2)"),
+        "uses input 'i2', which is not connected",
+    )
 
 
 def test_loop_needs_when():

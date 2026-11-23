@@ -171,15 +171,29 @@ def _validate_loop_step(step: "WorkflowStep") -> None:
     if step.type != "subworkflow" or step.subworkflow is None:
         raise RequestParameterInvalidException(f"Step {name}: a loop is only allowed on a subworkflow step.")
     loop = parse_loop(step.loop)
+    subworkflow_inputs = {input_step.label: input_step for input_step in step.subworkflow.input_steps}
     for step_input in step.inputs:
-        if step_input.default_value_set or step_input.value_from is not None:
+        input_step = subworkflow_inputs.get(step_input.name)
+        if step_input.default_value_set and input_step is not None and input_step.type != "parameter_input":
             raise RequestParameterInvalidException(
-                f"Step {name}: a default or valueFrom (value_from) on input '{step_input.name}' of a loop step is not supported yet."
+                f"Step {name}: a default on input '{step_input.name}' of a loop step, a dataset or collection input, "
+                "is not supported."
+            )
+        if step_input.value_from is not None and input_step is None:
+            # Its result is recorded on the subworkflow input it feeds, so that it is evaluated once.
+            raise RequestParameterInvalidException(
+                f"Step {name}: a valueFrom (value_from) on input '{step_input.name}' of a loop step, which is not "
+                "an input of the subworkflow, is not supported yet."
             )
     if not step.when_expression:
         raise RequestParameterInvalidException(f"Step {name}: a loop step needs a 'when' expression.")
-    # An expression sees the input object of an iteration; the first one holds only connected inputs.
-    connected_inputs = {connection.input_name for connection in step.input_connections}
+    # An expression sees the input object of an iteration; the first one holds the connected inputs
+    # and those with a default or a value_from on the step.
+    connected_inputs: set[str | None] = {connection.input_name for connection in step.input_connections} | {
+        step_input.name
+        for step_input in step.inputs
+        if (step_input.default_value_set and step_input.default_value is not None) or step_input.value_from is not None
+    }
     if unconnected := _unconnected_reference(str(step.when_expression), connected_inputs):
         raise RequestParameterInvalidException(
             f"Step {name}: the 'when' expression uses input '{unconnected}', which is not connected."
@@ -191,10 +205,9 @@ def _validate_loop_step(step: "WorkflowStep") -> None:
                     f"Step {name}: output '{subworkflow_output_label(workflow_output)}' is a parameter; "
                     "collecting parameters of all iterations is not supported yet."
                 )
-    input_labels = {input_step.label for input_step in step.subworkflow.input_steps}
+    input_labels = set(subworkflow_inputs)
     # Outputs are named as the subworkflow step and the loop at run time name them: "N:output_name" when unlabelled.
     output_labels = {subworkflow_output_label(workflow_output) for workflow_output in step.subworkflow.workflow_outputs}
-    subworkflow_inputs = {input_step.label: input_step for input_step in step.subworkflow.input_steps}
     for input_name, rule in loop.inputs.items():
         if input_name not in input_labels:
             raise RequestParameterInvalidException(
@@ -270,7 +283,7 @@ def _validate_several_sources(step_name: str, input_name: str, rule: LoopInput) 
         )
 
 
-def _unconnected_reference(expression: str, connected_inputs: set[str]) -> str | None:
+def _unconnected_reference(expression: str, connected_inputs: set[str | None]) -> str | None:
     for match in INPUT_REFERENCE.finditer(expression):
         input_name = match.group(1) or match.group(2)
         if input_name not in connected_inputs:
