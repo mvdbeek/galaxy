@@ -1415,10 +1415,11 @@ def test_finish_handles_external_metadata(fake_instance, fake_htcondor, runner_f
     _set_job_events(fake_htcondor, cjs, ["JOB_TERMINATED"])
     metadata_calls = []
 
-    def handle_metadata_externally(job_wrapper_arg, resolve_requirements=False):
-        metadata_calls.append((job_wrapper_arg, resolve_requirements))
+    def handle_metadata_externally_then(job_state, then, resolve_requirements=False):
+        metadata_calls.append((job_state.job_wrapper, resolve_requirements))
+        then(job_state)
 
-    monkeypatch.setattr(runner, "_handle_metadata_externally", handle_metadata_externally)
+    monkeypatch.setattr(runner, "_handle_metadata_externally_then", handle_metadata_externally_then)
 
     runner.check_watched_items()
 

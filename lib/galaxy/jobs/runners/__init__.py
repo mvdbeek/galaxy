@@ -13,6 +13,7 @@ import threading
 import time
 import traceback
 import uuid
+from collections.abc import Callable
 from queue import (
     Empty,
     Queue,
@@ -78,6 +79,7 @@ from galaxy.version import (
     VERSION,
     VERSION_MAJOR,
 )
+from .metadata_tasks import CeleryMetadataTasks
 from .state_handler_factory import build_state_handlers
 
 if TYPE_CHECKING:
@@ -92,6 +94,8 @@ if TYPE_CHECKING:
 log = get_logger(__name__)
 
 STOP_SIGNAL = object()
+
+JobStateT = TypeVar("JobStateT", bound="JobState")
 
 
 JOB_RUNNER_PARAMETER_UNKNOWN_MESSAGE = "Invalid job runner parameter for this plugin: %s"
@@ -168,6 +172,11 @@ class BaseJobRunner:
                 )
         self.runner_state_handlers = build_state_handlers()
         self._should_stop = False
+        self.metadata_tasks = CeleryMetadataTasks(
+            self.runner_name,
+            lambda work: self.work_queue.put(work),
+            poll_interval=self.app.config.job_runner_monitor_sleep,
+        )
 
     def start(self):
         for start_method in self.start_methods:
@@ -276,6 +285,7 @@ class BaseJobRunner:
 
     def shutdown(self):
         """Attempts to gracefully shut down the worker threads"""
+        self.metadata_tasks.shutdown()
         self._stop_worker_threads()
         self._join_worker_threads()
 
@@ -548,66 +558,109 @@ class BaseJobRunner:
                 "Celery backend not set. Please set `result_backend` on the `celery_conf` config option."
             )
 
+    def _setup_external_metadata(self, job_wrapper: "MinimalJobWrapper") -> str | None:
+        """Write the files external metadata reads, returning the set_meta command.
+
+        Returns None for a job in the error or deleted state, which needs no metadata.
+        """
+        if job_wrapper.get_state() in [model.Job.states.ERROR, model.Job.states.DELETED]:
+            return None
+        external_metadata_script = job_wrapper.setup_external_metadata(
+            output_fnames=job_wrapper.job_io.get_output_fnames(),
+            set_extension=True,
+            tmp_dir=job_wrapper.working_directory,
+            # We don't want to overwrite metadata that was copied over in init_meta(), as per established behavior
+            kwds={"overwrite": False},
+        )
+        if "celery" in job_wrapper.metadata_strategy:
+            self._verify_celery_config()
+            if self.recovers_finishing_jobs:
+                job_wrapper.change_state(model.Job.states.FINISHING, update_output_states=False)
+        return external_metadata_script
+
+    @staticmethod
+    def _set_job_metadata_kwargs(job_wrapper: "MinimalJobWrapper") -> dict[str, Any]:
+        return dict(
+            tool_job_working_directory=job_wrapper.working_directory,
+            job_id=job_wrapper.job_id,
+            extended_metadata_collection="extended" in job_wrapper.metadata_strategy,
+        )
+
     def _handle_metadata_externally(self, job_wrapper: "MinimalJobWrapper", resolve_requirements: bool = False):
         """
-        Set metadata externally. Used by the Pulsar job runner where this
-        shouldn't be attached to command line to execute.
+        Set metadata externally and wait for it to be set.
+
+        Runners that run the job itself on the worker thread (local, tasks) use this. Runners
+        that finish jobs from a work queue item use ``_handle_metadata_externally_then``, which
+        doesn't hold the worker thread while celery sets metadata.
         """
         # run the metadata setting script here
         # this is terminate-able when output dataset/job is deleted
         # so that long running set_meta()s can be canceled without having to reboot the server
-        if job_wrapper.get_state() not in [model.Job.states.ERROR, model.Job.states.DELETED]:
-            external_metadata_script = job_wrapper.setup_external_metadata(
-                output_fnames=job_wrapper.job_io.get_output_fnames(),
-                set_extension=True,
-                tmp_dir=job_wrapper.working_directory,
-                # We don't want to overwrite metadata that was copied over in init_meta(), as per established behavior
-                kwds={"overwrite": False},
-            )
-            metadata_strategy = job_wrapper.metadata_strategy
-            if "celery" in metadata_strategy:
-                self._verify_celery_config()
-                from galaxy.celery.tasks import set_job_metadata
+        external_metadata_script = self._setup_external_metadata(job_wrapper)
+        if external_metadata_script is None:
+            return
+        if "celery" in job_wrapper.metadata_strategy:
+            # galaxy.celery.tasks imports galaxy.jobs, which imports this module.
+            from galaxy.celery.tasks import set_job_metadata
 
-                if self.recovers_finishing_jobs:
-                    job_wrapper.change_state(model.Job.states.FINISHING, update_output_states=False)
-                # We're synchronously waiting for a task here. This means we have to have a result backend.
-                # That is bad practice and also means this can never become part of another task.
-                try:
-                    log.debug("Dispatching external metadata execution to celery for job: %d", job_wrapper.job_id)
-                    set_job_metadata.delay(
-                        tool_job_working_directory=job_wrapper.working_directory,
-                        job_id=job_wrapper.job_id,
-                        extended_metadata_collection="extended" in metadata_strategy,
-                    ).get()
-                except Exception:
-                    log.exception("Metadata task failed")
-                    return
-            else:
-                lib_adjust = GALAXY_LIB_ADJUST_TEMPLATE % job_wrapper.galaxy_lib_dir
-                venv = GALAXY_VENV_TEMPLATE % job_wrapper.galaxy_virtual_env
-                external_metadata_script = f"{lib_adjust} {venv} {external_metadata_script}"
-                if resolve_requirements:
-                    set_metadata_tool = self.app.datatypes_registry.set_external_metadata_tool
-                    assert set_metadata_tool is not None
-                    dependency_shell_commands = set_metadata_tool.build_dependency_shell_commands(
-                        job_directory=job_wrapper.working_directory
-                    )
-                    if dependency_shell_commands:
-                        if isinstance(dependency_shell_commands, list):
-                            dependency_shell_commands = "&&".join(dependency_shell_commands)
-                        external_metadata_script = f"{dependency_shell_commands}&&{external_metadata_script}"
-                log.debug(
-                    "executing external set_meta script for job %d: %s", job_wrapper.job_id, external_metadata_script
-                )
-                subprocess.call(
-                    args=external_metadata_script,
-                    shell=True,
-                    cwd=job_wrapper.working_directory,
-                    env=os.environ,
-                    start_new_session=True,
-                )
+            # We're synchronously waiting for a task here. This means we have to have a result backend.
+            # That is bad practice and also means this can never become part of another task.
+            try:
+                log.debug("Dispatching external metadata execution to celery for job: %d", job_wrapper.job_id)
+                set_job_metadata.delay(**self._set_job_metadata_kwargs(job_wrapper)).get()
+            except Exception:
+                log.exception("Metadata task failed")
+                return
+        else:
+            self._run_external_metadata_script(job_wrapper, external_metadata_script, resolve_requirements)
+        log.debug("execution of external set_meta for job %d finished", job_wrapper.job_id)
+
+    def _handle_metadata_externally_then(
+        self, job_state: JobStateT, then: Callable[[JobStateT], None], resolve_requirements: bool = False
+    ) -> None:
+        """Set metadata externally, then call ``then(job_state)`` to finish the job.
+
+        With a celery metadata strategy this returns once the task is handed to
+        ``self.metadata_tasks``, and a worker thread calls ``then`` when the task is done,
+        whether it succeeded or not. The caller must leave the rest of finishing to ``then``.
+        """
+        job_wrapper = job_state.job_wrapper
+        external_metadata_script = self._setup_external_metadata(job_wrapper)
+        if external_metadata_script is not None:
+            if "celery" in job_wrapper.metadata_strategy:
+                # The task is only tracked in memory. After a restart the runner's recovery finishes
+                # the job again, which sends a new task.
+                self.metadata_tasks.submit(job_state, then, self._set_job_metadata_kwargs(job_wrapper))
+                return
+            self._run_external_metadata_script(job_wrapper, external_metadata_script, resolve_requirements)
             log.debug("execution of external set_meta for job %d finished", job_wrapper.job_id)
+        then(job_state)
+
+    def _run_external_metadata_script(
+        self, job_wrapper: "MinimalJobWrapper", external_metadata_script: str, resolve_requirements: bool
+    ) -> None:
+        lib_adjust = GALAXY_LIB_ADJUST_TEMPLATE % job_wrapper.galaxy_lib_dir
+        venv = GALAXY_VENV_TEMPLATE % job_wrapper.galaxy_virtual_env
+        external_metadata_script = f"{lib_adjust} {venv} {external_metadata_script}"
+        if resolve_requirements:
+            set_metadata_tool = self.app.datatypes_registry.set_external_metadata_tool
+            assert set_metadata_tool is not None
+            dependency_shell_commands = set_metadata_tool.build_dependency_shell_commands(
+                job_directory=job_wrapper.working_directory
+            )
+            if dependency_shell_commands:
+                if isinstance(dependency_shell_commands, list):
+                    dependency_shell_commands = "&&".join(dependency_shell_commands)
+                external_metadata_script = f"{dependency_shell_commands}&&{external_metadata_script}"
+        log.debug("executing external set_meta script for job %d: %s", job_wrapper.job_id, external_metadata_script)
+        subprocess.call(
+            args=external_metadata_script,
+            shell=True,
+            cwd=job_wrapper.working_directory,
+            env=os.environ,
+            start_new_session=True,
+        )
 
     def get_job_file(self, job_wrapper: "MinimalJobWrapper", **kwds) -> str:
         job_metrics = job_wrapper.app.job_metrics
@@ -1202,8 +1255,9 @@ class AsynchronousJobRunner(BaseJobRunner, Monitors, Generic[T]):
             job_state.job_wrapper.job_destination.params.get("embed_metadata_in_job", True)
         )
         if external_metadata:
-            self._handle_metadata_externally(job_state.job_wrapper, resolve_requirements=True)
-        self._finish_job(job_state)
+            self._handle_metadata_externally_then(job_state, self._finish_job, resolve_requirements=True)
+        else:
+            self._finish_job(job_state)
 
     def _finish_job(self, job_state: T) -> None:
         """

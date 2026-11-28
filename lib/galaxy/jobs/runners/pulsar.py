@@ -1137,14 +1137,21 @@ class PulsarJobRunner(AsynchronousJobRunner[AsynchronousJobState]):
             job_state, check_output_detected_state
         ):
             return
+
+        def finish_pulsar_job(job_state: AsynchronousJobState) -> None:
+            self._finish_pulsar_job(
+                job_state.job_wrapper, result, check_output_detected_state=check_output_detected_state
+            )
+
         if handle_metadata_externally:
             # we need an actual exit code file in the job working directory to detect job errors in the metadata script
             with open(
                 os.path.join(job_wrapper.working_directory, f"galaxy_{job_wrapper.job_id}.ec"), "w"
             ) as exit_code_file:
                 exit_code_file.write(str(result.exit_code))
-            self._handle_metadata_externally(job_wrapper, resolve_requirements=True)
-        self._finish_pulsar_job(job_wrapper, result, check_output_detected_state=check_output_detected_state)
+            self._handle_metadata_externally_then(job_state, finish_pulsar_job, resolve_requirements=True)
+        else:
+            finish_pulsar_job(job_state)
 
     def _check_output_for_resubmission(
         self, job_state: AsynchronousJobState, result: PulsarFinishJobResult

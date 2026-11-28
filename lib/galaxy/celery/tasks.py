@@ -238,6 +238,10 @@ def set_job_metadata(
     sa_session: galaxy_scoped_session,
     task_user_id: int | None = None,
 ) -> None:
+    if has_finished(sa_session, job_id):
+        # After a handler restart, recovery sends a new task for a job whose first task may still be queued.
+        log.info("Job %s has finished, not setting its metadata", job_id)
+        return None
     return abort_when_job_stops(
         set_metadata_portable,
         session=sa_session,
@@ -480,6 +484,19 @@ def is_aborted(session: galaxy_scoped_session, job_id: int):
             )
         )
     ).scalar()
+
+
+def has_finished(session: galaxy_scoped_session, job_id: int) -> bool:
+    return bool(
+        session.execute(
+            select(
+                exists(model.Job.state).where(
+                    model.Job.id == job_id,
+                    model.Job.state.in_(model.Job.finished_states),
+                )
+            )
+        ).scalar()
+    )
 
 
 def abort_when_job_stops(function: Callable, session: galaxy_scoped_session, job_id: int, **kwargs) -> Any:
