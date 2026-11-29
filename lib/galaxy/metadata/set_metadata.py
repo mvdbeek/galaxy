@@ -26,6 +26,10 @@ except ImportError:
     # Package unit tests
     COMMAND_VERSION_FILENAME = "COMMAND_VERSION"
 
+from sqlalchemy import event
+from sqlalchemy.orm import Mapper
+from sqlalchemy.orm.interfaces import EXT_SKIP
+
 import galaxy.datatypes.registry
 import galaxy.model.mapping
 from galaxy.datatypes import sniff
@@ -172,7 +176,41 @@ def set_meta_with_tool_provided(
                 dataset_instance.metadata.remove_key(k)
 
 
+def configure_mappers_on_first_use() -> None:
+    """Only configure the mappers of model classes this process instantiates.
+
+    Configuring all mappers costs about 0.6 s, almost all of it setting up
+    relationships of classes the metadata process never builds. SQLAlchemy
+    configures every mapper when the first instance of any mapped class is
+    created; here mappers stay pending until their class is first instantiated.
+    """
+    registry = galaxy.model.mapper_registry
+    used: set[type] = set()
+
+    def first_init(manager, class_) -> None:
+        used.add(class_)
+        # SQLAlchemy re-runs configuration on every object construction while
+        # mappers are pending, so pending mappers are hidden between first uses.
+        registry._new_mappers = True
+
+    def before_mapper_configured(mapper, class_):
+        if class_ not in used:
+            return EXT_SKIP
+
+    def after_configured() -> None:
+        registry._new_mappers = False
+
+    # Instance events registered on Base do not reach classes such as
+    # HistoryDatasetAssociation whose direct bases are unmapped mixins.
+    for mapper in registry.mappers:
+        event.listen(mapper.class_, "first_init", first_init, raw=True)
+    event.listen(Mapper, "before_mapper_configured", before_mapper_configured, retval=True)
+    event.listen(Mapper, "after_configured", after_configured)
+
+
 def set_metadata():
+    if os.environ.get("GALAXY_SET_METADATA_CONFIGURE_ALL_MAPPERS") != "1":
+        configure_mappers_on_first_use()
     set_metadata_portable()
 
 
