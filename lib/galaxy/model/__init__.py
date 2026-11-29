@@ -6,6 +6,7 @@ the relationship cardinalities are obvious (e.g. prefer Dataset to Data)
 """
 
 import abc
+import functools
 import base64
 import errno
 import json
@@ -14014,19 +14015,30 @@ User.preferences = association_proxy("_preferences", "value", creator=UserPrefer
 
 # Optimized version of getting the current Galaxy session.
 # See https://github.com/sqlalchemy/sqlalchemy/discussions/7638 for approach
-session_partition = select(
-    GalaxySession,
-    func.row_number()
-    .over(
-        order_by=(GalaxySession.update_time.desc().nulls_last(), GalaxySession.id.desc()),
-        partition_by=GalaxySession.user_id,
-    )
-    .label("index"),
-).alias()
-partitioned_session = aliased(GalaxySession, session_partition)
+@functools.cache
+def _partitioned_galaxy_session():
+    # Built on first use: aliased() configures every mapper in the registry, which
+    # at module scope would make importing galaxy.model pay for it.
+    session_partition = select(
+        GalaxySession,
+        func.row_number()
+        .over(
+            order_by=(GalaxySession.update_time.desc().nulls_last(), GalaxySession.id.desc()),
+            partition_by=GalaxySession.user_id,
+        )
+        .label("index"),
+    ).alias()
+    return session_partition, aliased(GalaxySession, session_partition)
+
+
+def _current_galaxy_session_primaryjoin():
+    session_partition, partitioned_session = _partitioned_galaxy_session()
+    return and_(partitioned_session.user_id == User.id, session_partition.c.index < 2)
+
+
 User.current_galaxy_session = relationship(
-    partitioned_session,
-    primaryjoin=and_(partitioned_session.user_id == User.id, session_partition.c.index < 2),
+    lambda: _partitioned_galaxy_session()[1],
+    primaryjoin=_current_galaxy_session_primaryjoin,
     uselist=False,
     viewonly=True,
 )
