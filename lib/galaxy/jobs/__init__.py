@@ -40,7 +40,6 @@ from packaging.version import Version
 from pulsar.client.staging import COMMAND_VERSION_FILENAME
 from sqlalchemy import (
     and_,
-    delete,
     func,
     inspect,
     or_,
@@ -103,7 +102,11 @@ from galaxy.metadata import (
     job_metadata_directory,
     REMOTE_COMMAND_LINE_FILE,
 )
-from galaxy.metadata.run import latest_metadata_run
+from galaxy.metadata.run import (
+    read_run,
+    remove_run,
+    RunState,
+)
 from galaxy.model import (
     Dataset,
     Job,
@@ -1779,7 +1782,7 @@ class MinimalJobWrapper(HasResourceParameters):
             job.info = info
         job.set_state(Job.states.RESUBMITTED)
         # The job runs again, so a metadata run of the earlier attempt says nothing about its outputs.
-        self.sa_session.execute(delete(model.JobMetadataRun).where(model.JobMetadataRun.job_id == job.id))
+        remove_run(self.working_directory)
         self.sa_session.add(job)
         self.sa_session.commit()
 
@@ -2247,9 +2250,10 @@ class MinimalJobWrapper(HasResourceParameters):
         if "celery" not in self.metadata_strategy:
             return None
         if job.id not in self._failed_metadata_run_errors:
-            run = latest_metadata_run(self.sa_session, job.id)
+            run = read_run(self.working_directory)
             error = None
-            if run is not None and run.state == model.JobMetadataRun.states.FAILED:
+            if run is not None and run.state == RunState.FAILED:
+                log.error("(%s) Metadata run %s failed: %s\n%s", job.id, run.id, run.error, run.admin_detail)
                 error = run.error or "Setting metadata for this job's outputs failed."
             self._failed_metadata_run_errors[job.id] = error
         return self._failed_metadata_run_errors[job.id]

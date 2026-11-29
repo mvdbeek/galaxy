@@ -3159,45 +3159,6 @@ class JobStateHistory(Base, RepresentById):
         self.info = job.info
 
 
-class JobMetadataRun(Base, RepresentById):
-    """One run of ``set_metadata`` for a job's outputs in a celery worker.
-
-    The row is the record of where the run stands. The celery message that starts the run and
-    the control message that tells the job's handler it ended only wake a process up, which
-    then reads the row.
-    """
-
-    __tablename__ = "job_metadata_run"
-
-    class states(StrEnum):
-        QUEUED = "queued"
-        RUNNING = "running"
-        SUCCEEDED = "succeeded"
-        FAILED = "failed"
-
-    finished_states = (states.SUCCEEDED, states.FAILED)
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    create_time: Mapped[datetime] = mapped_column(default=now, nullable=True)
-    update_time: Mapped[datetime] = mapped_column(default=now, onupdate=now, nullable=True)
-    job_id: Mapped[int] = mapped_column(ForeignKey("job.id"), index=True)
-    state: Mapped[str] = mapped_column(String(32), index=True, default=states.QUEUED)
-    #: How often a process setting the metadata died without recording a result.
-    interruptions: Mapped[int] = mapped_column(default=0)
-    #: Deliveries of the task that found the run already finished.
-    duplicate_deliveries: Mapped[int] = mapped_column(default=0)
-    #: Identifies the process that set the run to running, so only its owner changes it.
-    attempt: Mapped[str | None] = mapped_column(String(32))
-    #: ``hostname:pid`` of the process that last set the run to running.
-    worker: Mapped[str | None] = mapped_column(String(255))
-    #: Seconds the computation may take, unlimited if null.
-    time_limit: Mapped[int | None]
-    #: Why the run failed, shown to the user.
-    error: Mapped[str | None] = mapped_column(TEXT)
-    #: Details of the failure for admins.
-    admin_detail: Mapped[str | None] = mapped_column(TEXT)
-
-
 class JobCredentialsContextAssociation(Base, RepresentById):
     __tablename__ = "job_credentials_context"
 

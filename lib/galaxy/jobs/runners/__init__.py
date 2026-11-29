@@ -28,10 +28,7 @@ from typing import (
     Union,
 )
 
-from sqlalchemy import (
-    select,
-    update,
-)
+from sqlalchemy import select
 from sqlalchemy.orm import object_session
 
 from galaxy import model
@@ -53,8 +50,10 @@ from galaxy.jobs.runners.util.job_script import (
     write_script,
 )
 from galaxy.metadata.run import (
-    latest_metadata_run,
+    create_run,
+    fail_run,
     NOT_SENT_MESSAGE,
+    read_run,
 )
 from galaxy.model.base import check_database_connection
 from galaxy.objectstore import get_disk_paths
@@ -178,8 +177,8 @@ class BaseJobRunner:
                 )
         self.runner_state_handlers = build_state_handlers()
         self._should_stop = False
-        # What to call, by job id, once the job's metadata run in celery has ended.
-        self._waiting_for_metadata: dict[int, tuple[Callable[[Any], None], JobState]] = {}
+        # The metadata run in celery a job waits for and what to call once it has ended, by job id.
+        self._waiting_for_metadata: dict[int, tuple[str, Callable[[Any], None], JobState]] = {}
         self._waiting_for_metadata_lock = threading.Lock()
 
     def start(self):
@@ -592,61 +591,53 @@ class BaseJobRunner:
     def _set_metadata_in_celery_then(self, job_state: JobStateT, then: Callable[[JobStateT], None]) -> None:
         """Have celery set the job's metadata, and queue ``then(job_state)`` once that has ended.
 
-        The job's ``JobMetadataRun`` row records where this stands. A job that gets here again
-        after a handler restart finds its row and waits for the run that is already under way.
+        The run file in the job's working directory records where this stands. A job that gets
+        here again after a handler restart finds it and waits for the run that is already
+        under way.
         """
         # galaxy.celery.tasks imports galaxy.jobs, which imports this module.
         from galaxy.celery.tasks import set_job_metadata_run
 
         job_wrapper = job_state.job_wrapper
         job_id = job_wrapper.job_id
-        run = latest_metadata_run(self.sa_session, job_id)
+        working_directory = job_wrapper.working_directory
+        run = read_run(working_directory)
         if run is None:
             if self._setup_external_metadata(job_wrapper) is None:
                 then(job_state)
                 return
-            time_limit = int(job_wrapper.get_destination_configuration("metadata_compute_time_limit", 0))
-            run = model.JobMetadataRun(job_id=job_id, time_limit=time_limit or None)
-            self.sa_session.add(run)
-            self.sa_session.commit()
+            run = create_run(working_directory)
+        if run.finished:
+            then(job_state)
+            return
         with self._waiting_for_metadata_lock:
-            self._waiting_for_metadata[job_id] = (then, job_state)
-        if run.state not in model.JobMetadataRun.finished_states:
-            # Also after a restart, when the task of an unfinished run may be gone: the handler
-            # stopped before it sent it, or the broker lost it. A second task waits for a run
-            # that is still being computed, and does nothing once it has ended.
-            try:
-                log.debug("(%s) Dispatching metadata run %s to celery", job_id, run.id)
-                set_job_metadata_run.delay(run_id=run.id, **self._set_job_metadata_kwargs(job_wrapper))
-            except Exception:
-                log.exception("(%s) Failed to send the task for metadata run %s", job_id, run.id)
-                self.sa_session.execute(
-                    update(model.JobMetadataRun)
-                    .where(
-                        model.JobMetadataRun.id == run.id,
-                        model.JobMetadataRun.state == model.JobMetadataRun.states.QUEUED,
-                    )
-                    .values(state=model.JobMetadataRun.states.FAILED, error=NOT_SENT_MESSAGE)
-                )
-                self.sa_session.commit()
+            self._waiting_for_metadata[job_id] = (run.id, then, job_state)
+        # Also after a restart, when the task of an unfinished run may be gone: the handler
+        # stopped before it sent it, or the broker lost it. A second task waits for a run
+        # that is still being computed, and does nothing once it has ended.
+        time_limit = int(job_wrapper.get_destination_configuration("metadata_compute_time_limit", 0))
+        try:
+            log.debug("(%s) Dispatching metadata run %s to celery", job_id, run.id)
+            set_job_metadata_run.delay(
+                run_id=run.id, time_limit=time_limit or None, **self._set_job_metadata_kwargs(job_wrapper)
+            )
+        except Exception:
+            log.exception("(%s) Failed to send the task for metadata run %s", job_id, run.id)
+            fail_run(self.app.model.engine, run.id, job_id, None, working_directory, NOT_SENT_MESSAGE)
         # The run may have ended before this thread started to wait for it.
-        self.metadata_run_finished(job_id)
+        run = read_run(working_directory)
+        if run is not None and run.finished:
+            self.metadata_run_finished(job_id, run.id)
 
-    def metadata_run_finished(self, job_id: int) -> None:
-        """Queue the rest of finishing ``job_id`` if it waits here for a metadata run that has ended."""
+    def metadata_run_finished(self, job_id: int, run_id: str) -> None:
+        """Queue the rest of finishing ``job_id`` if it waits here for metadata run ``run_id``."""
         with self._waiting_for_metadata_lock:
-            if job_id not in self._waiting_for_metadata:
+            waiting = self._waiting_for_metadata.get(job_id)
+            if waiting is None or waiting[0] != run_id:
                 return
-        with self.app.model.new_session() as session:
-            run = latest_metadata_run(session, job_id)
-            if run is None or run.state not in model.JobMetadataRun.finished_states:
-                return
-            if run.state == model.JobMetadataRun.states.FAILED:
-                log.error("(%s) Metadata run %s failed: %s\n%s", job_id, run.id, run.error, run.admin_detail)
-        with self._waiting_for_metadata_lock:
-            waiting = self._waiting_for_metadata.pop(job_id, None)
-        if waiting is not None:
-            self.work_queue.put(waiting)
+            del self._waiting_for_metadata[job_id]
+        _, then, job_state = waiting
+        self.work_queue.put((then, job_state))
 
     def _handle_metadata_externally(self, job_wrapper: "MinimalJobWrapper", resolve_requirements: bool = False):
         """

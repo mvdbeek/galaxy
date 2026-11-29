@@ -478,7 +478,7 @@ def admin_job_lock(app, **kwargs):
 
 def job_metadata_run_finished(app, **kwargs):
     """Continue finishing a job whose metadata run in celery ended."""
-    app.job_manager.job_handler.metadata_run_finished(kwargs["job_id"])
+    app.job_manager.job_handler.metadata_run_finished(kwargs["job_id"], kwargs["run_id"])
 
 
 def notify_users(app: "MinimalManagerApp", **kwargs) -> None:

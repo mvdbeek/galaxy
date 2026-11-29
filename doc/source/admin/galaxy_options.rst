@@ -5305,7 +5305,8 @@
     `consumer_timeout` and a Redis broker's `visibility_timeout`
     should be longer. The database connection must not go through a
     transaction-pooling proxy, since the process setting metadata
-    holds a session-level lock.
+    holds a session-level lock. The celery workers need read and write
+    access to the job working directories.
 :Default: ``3600``
 :Type: int
 

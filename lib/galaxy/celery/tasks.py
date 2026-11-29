@@ -63,13 +63,13 @@ from galaxy.metadata.run import (
     record_error,
     requeue_run,
     run_job_metadata,
+    RunOutcome,
 )
 from galaxy.metadata.set_metadata import set_metadata_portable
 from galaxy.model import (
     DatasetStorageOperationRun,
     DatasetStorageOperationSnapshot,
     Job,
-    JobMetadataRun,
     User,
     WorkerProcess,
 )
@@ -269,12 +269,13 @@ def set_job_metadata(
 
 @galaxy_task(action="set metadata for job", acks_late=True, reject_on_worker_lost=True, ignore_result=True)
 def set_job_metadata_run(
-    run_id: int,
+    run_id: str,
     job_id: int,
     tool_job_working_directory: str,
     extended_metadata_collection: bool,
     app: MinimalManagerApp,
     sa_session: galaxy_scoped_session,
+    time_limit: int | None = None,
     task_user_id: int | None = None,
 ) -> None:
     """Compute the metadata of job metadata run ``run_id`` and tell the job's handler it ended.
@@ -283,9 +284,10 @@ def set_job_metadata_run(
     ``run_job_metadata`` makes that safe.
     """
     attempt = uuid4().hex
+    engine = app.model.engine
     try:
-        _compute_metadata_run(
-            app, sa_session, run_id, job_id, attempt, tool_job_working_directory, extended_metadata_collection
+        ended = _compute_metadata_run(
+            app, run_id, job_id, attempt, tool_job_working_directory, extended_metadata_collection, time_limit
         )
     except Reject:
         raise
@@ -293,26 +295,26 @@ def set_job_metadata_run(
         # Celery acknowledges a task that raises, and nothing would deliver the run again.
         log.exception("Job %s metadata run %s failed", job_id, run_id)
         try:
-            sa_session.rollback()
-            record_error(sa_session, run_id, attempt, e)
+            ended = record_error(engine, run_id, job_id, attempt, tool_job_working_directory, e)
         except Exception:
             log.exception("Job %s metadata run %s: could not record the failure, trying again", job_id, run_id)
             worker_stopping.wait(10)
             raise Reject("could not record the outcome of the metadata run", requeue=True)
-    notify_job_handler(app, sa_session, job_id)
+    if ended:
+        notify_job_handler(app, sa_session, job_id, run_id)
 
 
 def _compute_metadata_run(
     app: MinimalManagerApp,
-    sa_session: galaxy_scoped_session,
-    run_id: int,
+    run_id: str,
     job_id: int,
     attempt: str,
     tool_job_working_directory: str,
     extended_metadata_collection: bool,
-) -> None:
-    time_limit = sa_session.scalar(select(JobMetadataRun.time_limit).where(JobMetadataRun.id == run_id))
-    sa_session.commit()
+    time_limit: int | None,
+) -> bool:
+    """Returns whether the run has ended, which the job's handler then needs to hear."""
+    engine = app.model.engine
     with running_metadata_futures_lock:
         if worker_stopping.is_set():
             raise Reject("celery worker is shutting down", requeue=True)
@@ -332,24 +334,25 @@ def _compute_metadata_run(
     try:
         outcome = future.result()
         log.info("Job %s metadata run %s: %s", job_id, run_id, outcome)
+        return outcome != RunOutcome.GONE
     except CancelledError:
-        requeue_run(sa_session, run_id, attempt)
+        requeue_run(engine, run_id, job_id, attempt, tool_job_working_directory)
         raise Reject("celery worker is shutting down", requeue=True)
     except ProcessExpired as e:
         # A shutdown that signals the whole process group ends the process before it is cancelled.
         if worker_stopping.wait(1):
-            requeue_run(sa_session, run_id, attempt)
+            requeue_run(engine, run_id, job_id, attempt, tool_job_working_directory)
             raise Reject("celery worker is shutting down", requeue=True)
         log.error("Job %s metadata run %s: process died with exit code %s", job_id, run_id, e.exitcode)
-        record_dead_process(sa_session, run_id, attempt, e.exitcode, time_limit)
+        return record_dead_process(engine, run_id, job_id, attempt, tool_job_working_directory, e.exitcode, time_limit)
     finally:
         running_metadata_futures.pop(attempt, None)
 
 
-def notify_job_handler(app: MinimalManagerApp, sa_session: galaxy_scoped_session, job_id: int) -> None:
+def notify_job_handler(app: MinimalManagerApp, sa_session: galaxy_scoped_session, job_id: int, run_id: str) -> None:
     """Tell the handler of ``job_id`` that a metadata run for it ended.
 
-    The message only wakes the handler up; it reads the outcome from the run's row. This
+    The message only wakes the handler up; it reads the outcome from the run file. This
     keeps trying while the control queue can't be reached, since a handler that isn't told
     would only find the run when it next starts.
     """
@@ -369,7 +372,11 @@ def notify_job_handler(app: MinimalManagerApp, sa_session: galaxy_scoped_session
                 log.warning("Job %s has no running handler to tell that its metadata run ended", job_id)
                 return
             send_control_task_to_process(
-                app, "job_metadata_run_finished", server_name=handler, hostname=hostname, kwargs={"job_id": job_id}
+                app,
+                "job_metadata_run_finished",
+                server_name=handler,
+                hostname=hostname,
+                kwargs={"job_id": job_id, "run_id": run_id},
             )
             return
         except Exception:

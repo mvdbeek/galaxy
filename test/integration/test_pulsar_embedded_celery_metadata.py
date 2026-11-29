@@ -11,8 +11,6 @@ from typing import Any
 from unittest.mock import patch
 from uuid import uuid4
 
-from sqlalchemy import select
-
 from galaxy.celery import (
     running_metadata_futures,
     tasks as celery_tasks,
@@ -20,16 +18,15 @@ from galaxy.celery import (
 )
 from galaxy.jobs.handler import JobHandler
 from galaxy.metadata.run import (
+    MetadataRun,
     PROCESS_DIED_MESSAGE,
+    read_run,
     run_job_metadata,
     RunOutcome,
     TIME_LIMIT_MESSAGE,
 )
 from galaxy.metadata.set_metadata import set_metadata_portable
-from galaxy.model import (
-    Job,
-    JobMetadataRun,
-)
+from galaxy.model import Job
 from galaxy.util.wait import wait_on
 from galaxy_test.base.populators import DatasetPopulator
 from galaxy_test.driver import integration_util
@@ -65,8 +62,9 @@ TIME_LIMIT = 3
 def controlled_run_job_metadata(control_directory: str, behaviour: str, **kwargs: Any) -> RunOutcome:
     """Stand-in for ``run_job_metadata`` in the celery worker's fork pool.
 
-    Records each computation as a file in ``control_directory``, then holds it until the
-    ``release`` file exists, fails it, or ends its process, depending on ``behaviour``.
+    Records each computation, and each delivery that returned, as a file in
+    ``control_directory``. Holds a computation until the ``release`` file exists, fails it, or
+    ends its process, depending on ``behaviour``.
     """
     control = Path(control_directory)
 
@@ -85,7 +83,9 @@ def controlled_run_job_metadata(control_directory: str, behaviour: str, **kwargs
             time.sleep(WAIT_TIMEOUT)
         set_metadata_portable(**compute_kwargs)
 
-    return run_job_metadata(compute=compute, **kwargs)
+    outcome = run_job_metadata(compute=compute, **kwargs)
+    (control / f"returned_{kwargs['job_id']}_{uuid4().hex}").touch()
+    return outcome
 
 
 class MetadataComputations:
@@ -94,6 +94,9 @@ class MetadataComputations:
 
     def started(self, job_id: int) -> int:
         return len(list(self._control_directory.glob(f"computing_{job_id}_*")))
+
+    def returned(self, job_id: int) -> int:
+        return len(list(self._control_directory.glob(f"returned_{job_id}_*")))
 
     def wait_for_start(self, job_id: int) -> None:
         wait_on(lambda: self.started(job_id) or None, "metadata computation to start", timeout=WAIT_TIMEOUT)
@@ -115,6 +118,8 @@ class EmbeddedPulsarCeleryMetadataTestCase(integration_util.IntegrationTestCase)
         super().handle_galaxy_config_kwds(config)
         config["job_config"] = JOB_CONFIG
         config["metadata_strategy"] = "directory_celery"
+        # Keeps the run file for the tests to read.
+        config["cleanup_job"] = "never"
 
     @contextmanager
     def _metadata_computations(self, behaviour: str) -> Iterator[MetadataComputations]:
@@ -149,9 +154,14 @@ class EmbeddedPulsarCeleryMetadataTestCase(integration_util.IntegrationTestCase)
     def _wait_for_job_state(self, job_id: str, state: str) -> None:
         wait_on(lambda: True if self._job_state(job_id) == state else None, f"job state {state}", timeout=60)
 
-    def _metadata_runs(self, job_id: str) -> list[JobMetadataRun]:
-        with self._app.model.new_session() as session:
-            return list(session.scalars(select(JobMetadataRun).where(JobMetadataRun.job_id == self._decode_id(job_id))))
+    def _job_directory(self, job_id: str) -> str:
+        (job_directory,) = Path(self._app.config.jobs_directory).glob(f"**/{self._decode_id(job_id)}/metadata")
+        return str(job_directory.parent)
+
+    def _metadata_run(self, job_id: str) -> MetadataRun:
+        run = read_run(self._job_directory(job_id))
+        assert run
+        return run
 
 
 class TestEmbeddedPulsarCeleryMetadata(EmbeddedPulsarCeleryMetadataTestCase):
@@ -168,7 +178,7 @@ class TestEmbeddedPulsarCeleryMetadata(EmbeddedPulsarCeleryMetadataTestCase):
             self.dataset_populator.wait_for_job(second_job_id, assert_ok=True)
         for job_id in (first_job_id, second_job_id):
             assert self._output_states(history_id, job_id) == ["ok", "ok"]
-            assert [run.state for run in self._metadata_runs(job_id)] == ["succeeded"]
+            assert self._metadata_run(job_id).state == "succeeded"
 
     def test_failed_metadata_run_finishes_job(self, history_id: str) -> None:
         with self._metadata_computations("raise"):
@@ -186,27 +196,25 @@ class TestEmbeddedPulsarCeleryMetadata(EmbeddedPulsarCeleryMetadataTestCase):
         outputs = self._outputs(history_id, job_id)
         assert [output["state"] for output in outputs] == ["failed_metadata", "failed_metadata"]
         assert outputs[0]["misc_info"] == PROCESS_DIED_MESSAGE
-        (run,) = self._metadata_runs(job_id)
-        assert "SIGKILL" in (run.admin_detail or "")
+        assert "SIGKILL" in (self._metadata_run(job_id).admin_detail or "")
 
     def test_second_task_for_finished_run_computes_nothing(self, history_id: str) -> None:
         with self._metadata_computations("run") as computations:
             job_id = self._run_create_2(history_id)
             self.dataset_populator.wait_for_job(job_id, assert_ok=True)
-            (run,) = self._metadata_runs(job_id)
+            decoded_job_id = self._decode_id(job_id)
             celery_tasks.set_job_metadata_run.delay(
-                run_id=run.id,
-                job_id=run.job_id,
-                # Cleaned up with the finished job.
-                tool_job_working_directory=os.path.join(self._tempdir, "removed_job_working_directory"),
+                run_id=self._metadata_run(job_id).id,
+                job_id=decoded_job_id,
+                tool_job_working_directory=self._job_directory(job_id),
                 extended_metadata_collection=False,
             )
             wait_on(
-                lambda: self._metadata_runs(job_id)[0].duplicate_deliveries or None,
+                lambda: computations.returned(decoded_job_id) == 2 or None,
                 "second delivery of the metadata run",
                 timeout=WAIT_TIMEOUT,
             )
-            assert computations.started(run.job_id) == 1
+            assert computations.started(decoded_job_id) == 1
         assert self._output_states(history_id, job_id) == ["ok", "ok"]
 
     def test_handler_restart_waits_for_the_running_metadata_run(self, history_id: str) -> None:
@@ -234,7 +242,7 @@ class TestEmbeddedPulsarCeleryMetadata(EmbeddedPulsarCeleryMetadataTestCase):
             self.dataset_populator.wait_for_job(job_id, assert_ok=True)
             assert computations.started(decoded_job_id) == 1
         assert self._output_states(history_id, job_id) == ["ok", "ok"]
-        assert [run.state for run in self._metadata_runs(job_id)] == ["succeeded"]
+        assert self._metadata_run(job_id).state == "succeeded"
 
     def test_stopping_celery_worker_hands_the_metadata_run_back(self, history_id: str) -> None:
         with self._metadata_computations("hold") as computations:
@@ -247,7 +255,7 @@ class TestEmbeddedPulsarCeleryMetadata(EmbeddedPulsarCeleryMetadataTestCase):
                 for future in list(running_metadata_futures.values()):
                     future.cancel()
                 wait_on(
-                    lambda: self._metadata_runs(job_id)[0].state == "queued" or None,
+                    lambda: self._metadata_run(job_id).state == "queued" or None,
                     "metadata run to be handed back",
                     timeout=WAIT_TIMEOUT,
                 )
@@ -258,7 +266,7 @@ class TestEmbeddedPulsarCeleryMetadata(EmbeddedPulsarCeleryMetadataTestCase):
             self.dataset_populator.wait_for_job(job_id, assert_ok=True)
             assert computations.started(decoded_job_id) == 2
         assert self._output_states(history_id, job_id) == ["ok", "ok"]
-        (run,) = self._metadata_runs(job_id)
+        run = self._metadata_run(job_id)
         assert run.state == "succeeded"
         assert run.interruptions == 0
 
