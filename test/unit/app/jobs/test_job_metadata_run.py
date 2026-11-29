@@ -11,6 +11,7 @@ from galaxy.metadata.run import (
     create_run,
     fail_run,
     INTERRUPTED_MESSAGE,
+    InvalidRunFile,
     JOB_ENDED_MESSAGE,
     job_lock,
     MetadataRun,
@@ -244,7 +245,41 @@ def test_run_file_that_is_a_link_is_not_followed(runs: MetadataRuns, tmp_path) -
     elsewhere = tmp_path / "elsewhere.json"
     os.rename(tmp_path / "metadata" / "run.json", elsewhere)
     os.symlink(elsewhere, tmp_path / "metadata" / "run.json")
-    with pytest.raises(OSError):
+    with pytest.raises(InvalidRunFile):
         read_run(runs.job_directory)
     write_run(runs.job_directory, run)
     assert not os.path.islink(tmp_path / "metadata" / "run.json")
+
+
+def test_run_file_that_is_not_a_run_is_invalid(runs: MetadataRuns, tmp_path) -> None:
+    (tmp_path / "metadata" / "run.json").write_text('{"state": "done"}')
+    with pytest.raises(InvalidRunFile):
+        read_run(runs.job_directory)
+
+
+def test_creating_a_run_twice_keeps_the_first(runs: MetadataRuns, tmp_path) -> None:
+    run = create_run(runs.job_directory)
+    assert create_run(runs.job_directory) == run
+    assert runs.get() == run
+    assert [path.name for path in (tmp_path / "metadata").iterdir()] == ["run.json"]
+
+
+def test_attempt_that_lost_the_run_records_nothing(runs: MetadataRuns) -> None:
+    run = runs.create()
+
+    def lose_run(**kwargs: Any) -> None:
+        # What a later delivery does after this attempt's lock was lost with its database session.
+        taken = runs.get()
+        taken.attempt = "later"
+        write_run(runs.job_directory, taken)
+
+    assert runs.run(run, lose_run) == RunOutcome.SUPERSEDED
+    current = runs.get()
+    assert current.state == RunState.RUNNING
+    assert current.attempt == "later"
+
+
+def test_run_the_job_no_longer_has_cannot_be_failed(runs: MetadataRuns) -> None:
+    run = runs.create()
+    remove_run(runs.job_directory)
+    assert fail_run(runs.engine, run.id, runs.job_id, None, runs.job_directory, NOT_SENT_MESSAGE) is None

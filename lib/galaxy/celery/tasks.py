@@ -59,6 +59,7 @@ from galaxy.managers.queue_metrics import emit_queue_metrics
 from galaxy.managers.tool_data import ToolDataImportManager
 from galaxy.managers.workflow_completion import WorkflowCompletionManager
 from galaxy.metadata.run import (
+    InvalidRunFile,
     record_dead_process,
     record_error,
     requeue_run,
@@ -295,7 +296,12 @@ def set_job_metadata_run(
         # Celery acknowledges a task that raises, and nothing would deliver the run again.
         log.exception("Job %s metadata run %s failed", job_id, run_id)
         try:
-            ended = record_error(engine, run_id, job_id, attempt, tool_job_working_directory, e)
+            ended = _ended_or_requeue(record_error(engine, run_id, job_id, attempt, tool_job_working_directory, e))
+        except Reject:
+            raise
+        except InvalidRunFile:
+            # Nothing can be recorded in it. The handler fails the job when it reads the file.
+            ended = True
         except Exception:
             log.exception("Job %s metadata run %s: could not record the failure, trying again", job_id, run_id)
             worker_stopping.wait(10)
@@ -334,7 +340,7 @@ def _compute_metadata_run(
     try:
         outcome = future.result()
         log.info("Job %s metadata run %s: %s", job_id, run_id, outcome)
-        return outcome != RunOutcome.GONE
+        return outcome not in (RunOutcome.GONE, RunOutcome.SUPERSEDED)
     except CancelledError:
         requeue_run(engine, run_id, job_id, attempt, tool_job_working_directory)
         raise Reject("celery worker is shutting down", requeue=True)
@@ -344,9 +350,24 @@ def _compute_metadata_run(
             requeue_run(engine, run_id, job_id, attempt, tool_job_working_directory)
             raise Reject("celery worker is shutting down", requeue=True)
         log.error("Job %s metadata run %s: process died with exit code %s", job_id, run_id, e.exitcode)
-        return record_dead_process(engine, run_id, job_id, attempt, tool_job_working_directory, e.exitcode, time_limit)
+        return _ended_or_requeue(
+            record_dead_process(engine, run_id, job_id, attempt, tool_job_working_directory, e.exitcode, time_limit)
+        )
     finally:
         running_metadata_futures.pop(attempt, None)
+
+
+def _ended_or_requeue(ended: bool | None) -> bool:
+    """Whether the run this delivery could not compute has ended, giving the message back if it has not.
+
+    An unfinished run belongs to another process. The next delivery waits for that process if
+    it is alive and tells the handler what it recorded, or finds the run interrupted.
+    """
+    if ended is False:
+        # Leaves time for whatever ended this delivery's process to pass.
+        worker_stopping.wait(5)
+        raise Reject("the metadata run is not finished", requeue=True)
+    return bool(ended)
 
 
 def notify_job_handler(app: MinimalManagerApp, sa_session: galaxy_scoped_session, job_id: int, run_id: str) -> None:

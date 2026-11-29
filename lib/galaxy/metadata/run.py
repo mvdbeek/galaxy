@@ -67,6 +67,11 @@ ERROR_MESSAGE = "Setting metadata for this job's outputs failed: {summary}"
 NOT_SENT_MESSAGE = "Galaxy could not start setting metadata for this job's outputs."
 JOB_ENDED_MESSAGE = "The job ended before metadata was set for its outputs."
 
+
+class InvalidRunFile(Exception):
+    """The run file can't be read as a metadata run."""
+
+
 job_table = cast(Table, Job.__table__)
 
 
@@ -85,6 +90,8 @@ class RunOutcome(StrEnum):
     DUPLICATE = "duplicate"
     #: The delivery is for a run the job no longer has.
     GONE = "gone"
+    #: Another delivery took over the run while this one computed, and has not finished it.
+    SUPERSEDED = "superseded"
 
 
 @dataclass
@@ -121,33 +128,64 @@ def _run_path(tool_job_working_directory: str) -> str:
 
 def read_run(tool_job_working_directory: str) -> MetadataRun | None:
     """The job's metadata run, None if it has none."""
+    path = _run_path(tool_job_working_directory)
     try:
         # The job can write to its working directory, so don't follow a link it left here.
-        fd = os.open(_run_path(tool_job_working_directory), os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     except FileNotFoundError:
         return None
-    with os.fdopen(fd) as f:
-        values = json.load(f)
-    values["state"] = RunState(values["state"])
-    return MetadataRun(**values)
+    except OSError as e:
+        raise InvalidRunFile(f"Cannot open metadata run file {path}: {e}") from e
+    try:
+        with os.fdopen(fd) as f:
+            values = json.load(f)
+        values["state"] = RunState(values["state"])
+        return MetadataRun(**values)
+    except (ValueError, TypeError, KeyError) as e:
+        raise InvalidRunFile(f"Metadata run file {path} is not a metadata run: {e}") from e
+
+
+def _write_temporary(tool_job_working_directory: str, run: MetadataRun) -> str:
+    temporary_path = f"{_run_path(tool_job_working_directory)}.{uuid4().hex}"
+    fd = os.open(temporary_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o666)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(asdict(run), f)
+            f.flush()
+            os.fsync(f.fileno())
+    except BaseException:
+        os.unlink(temporary_path)
+        raise
+    return temporary_path
 
 
 def write_run(tool_job_working_directory: str, run: MetadataRun) -> None:
-    path = _run_path(tool_job_working_directory)
-    temporary_path = f"{path}.{uuid4().hex}"
-    fd = os.open(temporary_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump(asdict(run), f)
-        f.flush()
-        os.fsync(f.fileno())
-    # Readers see the old file or the new one, never part of one.
-    os.replace(temporary_path, path)
+    temporary_path = _write_temporary(tool_job_working_directory, run)
+    try:
+        # Readers see the old file or the new one, never part of one.
+        os.replace(temporary_path, _run_path(tool_job_working_directory))
+    except BaseException:
+        os.unlink(temporary_path)
+        raise
 
 
 def create_run(tool_job_working_directory: str) -> MetadataRun:
-    """Record that the job has a metadata run to compute. Called by the job's handler before it sends the task."""
+    """Record that the job has a metadata run to compute, and return it.
+
+    Called by the job's handler before it sends the task. Returns the job's run if it already
+    has one, so two passes at finishing a job wait for the same run.
+    """
     run = MetadataRun(id=uuid4().hex)
-    write_run(tool_job_working_directory, run)
+    temporary_path = _write_temporary(tool_job_working_directory, run)
+    try:
+        # Unlike a rename, a link fails if the run file exists.
+        os.link(temporary_path, _run_path(tool_job_working_directory))
+    except FileExistsError:
+        existing = read_run(tool_job_working_directory)
+        assert existing is not None
+        return existing
+    finally:
+        os.unlink(temporary_path)
     return run
 
 
@@ -169,26 +207,30 @@ def job_lock(connection: Connection, job_id: int, tool_job_working_directory: st
     """
     if connection.dialect.name == "postgresql":
         keys = {"namespace": ADVISORY_LOCK_NAMESPACE, "job_id": job_id % 2**31}
+        if not wait:
+            # A transaction lock, so a pooled connection can't go back to its pool holding it.
+            try:
+                yield bool(
+                    connection.execute(text("SELECT pg_try_advisory_xact_lock(:namespace, :job_id)"), keys).scalar()
+                )
+            finally:
+                connection.rollback()
+            return
         # Have the server notice a holder whose host dropped off the network, and release its lock.
         connection.execute(text("SET tcp_keepalives_idle = 60"))
         connection.execute(text("SET tcp_keepalives_interval = 10"))
         connection.execute(text("SET tcp_keepalives_count = 6"))
-        if wait:
-            connection.execute(text("SELECT pg_advisory_lock(:namespace, :job_id)"), keys)
-            acquired = True
-        else:
-            acquired = bool(connection.execute(text("SELECT pg_try_advisory_lock(:namespace, :job_id)"), keys).scalar())
+        connection.execute(text("SELECT pg_advisory_lock(:namespace, :job_id)"), keys)
         connection.commit()
         try:
-            yield acquired
+            yield True
         finally:
-            if acquired:
-                connection.execute(text("SELECT pg_advisory_unlock(:namespace, :job_id)"), keys)
-                connection.commit()
+            connection.execute(text("SELECT pg_advisory_unlock(:namespace, :job_id)"), keys)
+            connection.commit()
     else:
         # Other databases run Galaxy and celery on one host, where a file lock does the same.
         lock_path = os.path.join(tool_job_working_directory, "metadata", ".set_metadata.lock")
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o666)
         try:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -284,8 +326,10 @@ def run_job_metadata(
             # Only while this attempt still owns the run: if the lock was lost with the database
             # connection, a later delivery may have recorded an outcome already.
             run = read_run(tool_job_working_directory)
-            if run is None or run.id != run_id or run.state != RunState.RUNNING or run.attempt != attempt:
-                return RunOutcome.DUPLICATE
+            if run is None or run.id != run_id:
+                return RunOutcome.GONE
+            if run.state != RunState.RUNNING or run.attempt != attempt:
+                return RunOutcome.DUPLICATE if run.finished else RunOutcome.SUPERSEDED
             if error is None:
                 run.state = RunState.SUCCEEDED
             else:
@@ -304,10 +348,10 @@ def record_dead_process(
     tool_job_working_directory: str,
     exitcode: int,
     time_limit: int | None,
-) -> bool:
+) -> bool | None:
     """Fail the run after the process computing it for ``attempt`` died with ``exitcode``.
 
-    Returns whether the run has ended.
+    Returns whether the run has ended, None if the job no longer has it.
     """
     if exitcode == -signal.SIGALRM:
         error = TIME_LIMIT_MESSAGE.format(limit=time_limit)
@@ -319,13 +363,17 @@ def record_dead_process(
             detail = f"{detail} (signal {signal.Signals(-exitcode).name})"
         if exitcode == -signal.SIGKILL:
             detail = f"{detail}. It may have run out of memory."
-    return fail_run(engine, run_id, job_id, attempt, tool_job_working_directory, error, detail)
+    # The dead process's database session may take a moment to end and release the lock.
+    return fail_run(engine, run_id, job_id, attempt, tool_job_working_directory, error, detail, lock_timeout=5)
 
 
 def record_error(
     engine: Engine, run_id: str, job_id: int, attempt: str, tool_job_working_directory: str, error: BaseException
-) -> bool:
-    """Fail the run after ``attempt`` could not record a result itself. Returns whether the run has ended."""
+) -> bool | None:
+    """Fail the run after ``attempt`` could not record a result itself.
+
+    Returns whether the run has ended, None if the job no longer has it.
+    """
     return fail_run(
         engine,
         run_id,
@@ -345,20 +393,22 @@ def fail_run(
     tool_job_working_directory: str,
     error: str,
     admin_detail: str | None = None,
-) -> bool:
+    lock_timeout: float = 0,
+) -> bool | None:
     """Fail the run if ``attempt`` was running it, or if no attempt has started it.
 
     Without an ``attempt`` this fails the run whichever attempt started it.
 
     A run that a live process is computing is left alone: that process holds the lock and
-    records the outcome itself. Returns whether the run has ended.
+    records the outcome itself. Returns whether the run has ended, None if the job no longer
+    has it.
     """
 
     def fail(run: MetadataRun) -> None:
         if attempt is None or run.state == RunState.QUEUED or run.attempt == attempt:
             run.fail(error, admin_detail)
 
-    return _change_unlocked_run(engine, run_id, job_id, tool_job_working_directory, fail)
+    return _change_unlocked_run(engine, run_id, job_id, tool_job_working_directory, fail, lock_timeout)
 
 
 def requeue_run(engine: Engine, run_id: str, job_id: int, attempt: str, tool_job_working_directory: str) -> None:
@@ -380,14 +430,15 @@ def _change_unlocked_run(
     tool_job_working_directory: str,
     change: Callable[[MetadataRun], None],
     lock_timeout: float = 0,
-) -> bool:
+) -> bool | None:
     """Apply ``change`` to the unfinished run unless a process holds the job's lock.
 
-    Tries for the lock for up to ``lock_timeout`` seconds. Returns whether the run has ended.
+    Tries for the lock for up to ``lock_timeout`` seconds. Returns whether the run has ended,
+    None if the job no longer has it.
     """
     run = read_run(tool_job_working_directory)
     if run is None or run.id != run_id:
-        return False
+        return None
     if run.finished:
         return True
     deadline = time.monotonic() + lock_timeout
@@ -397,7 +448,7 @@ def _change_unlocked_run(
                 if locked:
                     run = read_run(tool_job_working_directory)
                     if run is None or run.id != run_id:
-                        return False
+                        return None
                     if not run.finished:
                         change(run)
                         write_run(tool_job_working_directory, run)
