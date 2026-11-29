@@ -93,11 +93,17 @@ class JobHandlerI:
     @abc.abstractmethod
     def shutdown(self): ...
 
+    def metadata_run_finished(self, job_id: int) -> None:
+        """Continue finishing ``job_id`` if a job runner here waits for its metadata run."""
+
 
 class JobHandler(JobHandlerI):
     """
     Handle the preparation, running, tracking, and finishing of jobs
     """
+
+    dispatcher: "DefaultJobDispatcher"
+    job_queue: "JobHandlerQueue"
 
     def __init__(self, app):
         self.app = app
@@ -115,6 +121,10 @@ class JobHandler(JobHandlerI):
     def shutdown(self):
         self.job_queue.shutdown()
         self.job_stop_queue.shutdown()
+
+    def metadata_run_finished(self, job_id: int) -> None:
+        for runner in self.dispatcher.job_runners.values():
+            runner.metadata_run_finished(job_id)
 
 
 class ItemGrabber:

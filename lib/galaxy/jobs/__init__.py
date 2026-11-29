@@ -40,6 +40,7 @@ from packaging.version import Version
 from pulsar.client.staging import COMMAND_VERSION_FILENAME
 from sqlalchemy import (
     and_,
+    delete,
     func,
     inspect,
     or_,
@@ -102,6 +103,7 @@ from galaxy.metadata import (
     job_metadata_directory,
     REMOTE_COMMAND_LINE_FILE,
 )
+from galaxy.metadata.run import latest_metadata_run
 from galaxy.model import (
     Dataset,
     Job,
@@ -1774,6 +1776,8 @@ class MinimalJobWrapper(HasResourceParameters):
         if info is not None:
             job.info = info
         job.set_state(Job.states.RESUBMITTED)
+        # The job runs again, so a metadata run of the earlier attempt says nothing about its outputs.
+        self.sa_session.execute(delete(model.JobMetadataRun).where(model.JobMetadataRun.job_id == job.id))
         self.sa_session.add(job)
         self.sa_session.commit()
 
@@ -2236,6 +2240,15 @@ class MinimalJobWrapper(HasResourceParameters):
                 *(unknown_datatype_job_message(extension, count) for extension, count in replaced.items()),
             ]
 
+    def _failed_metadata_run_error(self, job: Job) -> str | None:
+        """Why the job's metadata run in celery failed, None if it has none or it succeeded."""
+        if "celery" not in self.metadata_strategy:
+            return None
+        run = latest_metadata_run(self.sa_session, job.id)
+        if run is None or run.state != model.JobMetadataRun.states.FAILED:
+            return None
+        return run.error or "Setting metadata for this job's outputs failed."
+
     def _finish_dataset(
         self,
         output_name: str,
@@ -2302,6 +2315,10 @@ class MinimalJobWrapper(HasResourceParameters):
             if not metadata_set_successfully:
                 if self.tool.tool_type == "expression":
                     dataset.set_metadata_success_state()
+                elif metadata_run_error := self._failed_metadata_run_error(job):
+                    # The run was stopped or failed in celery, so it isn't tried again in this process.
+                    dataset.state = model.HistoryDatasetAssociation.states.FAILED_METADATA
+                    dataset.info = metadata_run_error
                 elif retry_internally:
                     # If Galaxy was expected to sniff type and didn't - do so.
                     if dataset.ext == "_sniff_":

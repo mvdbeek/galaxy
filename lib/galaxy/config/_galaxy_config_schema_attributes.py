@@ -397,6 +397,8 @@ class GalaxyAppConfigurationAttributes:
     calculate_dataset_hash: str
     hash_function: str
     metadata_strategy: str
+    metadata_compute_time_limit: int
+    metadata_max_interruptions: int
     retry_metadata_internally: bool
     max_metadata_value_size: int
     outputs_to_working_directory: bool

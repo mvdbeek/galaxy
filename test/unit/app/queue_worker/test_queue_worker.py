@@ -1,4 +1,5 @@
 import datetime
+import socket
 import time
 from dataclasses import (
     dataclass,
@@ -10,10 +11,12 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from galaxy import queue_worker
 from galaxy.model.database_heartbeat import DatabaseHeartbeat
 from galaxy.queue_worker import (
     GalaxyQueueWorker,
     send_control_task,
+    send_control_task_to_process,
     send_local_control_task,
 )
 from galaxy.queues import connection_from_config
@@ -135,6 +138,30 @@ def test_send_local_control_task_with_non_target_listeners(queue_worker_factory)
     assert app2.some_var == "foo"
     assert len(app1.tasks_executed) == 1
     assert len(app2.tasks_executed) == 0
+
+
+def test_send_control_task_to_process_reaches_only_that_process(queue_worker_factory):
+    sender = queue_worker_factory()
+    target = queue_worker_factory()
+    other = queue_worker_factory()
+    send_control_task_to_process(
+        sender, "echo", server_name=target.config.server_name, hostname=socket.gethostname(), kwargs={}
+    )
+    wait_for_var(target, "some_var", "bar")
+    assert target.tasks_executed == ["echo"]
+    assert sender.tasks_executed == []
+    assert other.tasks_executed == []
+
+
+def test_task_valid_before_start_runs_when_sent_before_the_process_started(queue_worker_factory, monkeypatch):
+    app = queue_worker_factory()
+    app.queue_worker.epoch = inf
+    monkeypatch.setattr(queue_worker, "TASKS_VALID_BEFORE_START", {"echo"})
+    send_control_task_to_process(
+        app, "echo", server_name=app.config.server_name, hostname=socket.gethostname(), kwargs={}
+    )
+    wait_for_var(app, "some_var", "bar")
+    assert app.tasks_executed == ["echo"]
 
 
 def test_send_control_task_noop_self(queue_worker_factory):

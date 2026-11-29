@@ -5289,6 +5289,36 @@
 :Type: str
 
 
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+``metadata_compute_time_limit``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+:Description:
+    Seconds a celery worker may spend setting the metadata of one
+    job's outputs, for the `directory_celery` and `extended_celery`
+    metadata strategies. Time the task waits in the queue does not
+    count. When the limit is reached the computation is stopped and
+    the outputs are set to the failed metadata state. Set to 0 for no
+    limit. A destination can override this with a
+    `metadata_compute_time_limit` parameter.
+:Default: ``3600``
+:Type: int
+
+
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+``metadata_max_interruptions``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+:Description:
+    How often setting a job's metadata in celery may start again after
+    the process doing it died (for example when it ran out of memory
+    or its host went down). With the default of 0 the outputs are set
+    to the failed metadata state the first time that happens.
+    Restarting celery workers gracefully does not count.
+:Default: ``0``
+:Type: int
+
+
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 ``retry_metadata_internally``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

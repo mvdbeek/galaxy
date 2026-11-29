@@ -154,6 +154,28 @@ def send_control_task(
     )
 
 
+def send_control_task_to_process(
+    app: "MinimalManagerApp", task: str, server_name: str, hostname: str, kwargs: dict[str, Any]
+) -> None:
+    """Send a control task to one Galaxy process. Raises if the message can't be published.
+
+    The process's queue is durable, so the message waits there while the process restarts.
+    """
+    queue_name = f"control.{server_name}@{hostname}"
+    log.info("Sending %s control task to %s.", task, queue_name)
+    connection = app.amqp_internal_connection_obj
+    assert connection is not None, "amqp_internal_connection is not configured"
+    with producers[connection].acquire(block=True, timeout=10) as producer:
+        producer.publish(
+            {"task": task, "kwargs": kwargs},
+            exchange="",
+            routing_key=queue_name,
+            declare=[Queue(queue_name, routing_key=queue_name)],
+            retry=True,
+            headers={"epoch": time.time()},
+        )
+
+
 class ControlTask:
     def __init__(self, queue_worker):
         self.queue_worker = queue_worker
@@ -454,6 +476,11 @@ def admin_job_lock(app, **kwargs):
     log.info(f"Administrative Job Lock is now set to {job_lock}. Jobs will {'not' if job_lock else 'now'} dispatch.")
 
 
+def job_metadata_run_finished(app, **kwargs):
+    """Continue finishing a job whose metadata run in celery ended."""
+    app.job_manager.job_handler.metadata_run_finished(kwargs["job_id"])
+
+
 def notify_users(app: "MinimalManagerApp", **kwargs) -> None:
     """Push SSE events to connected users on this worker process."""
     payload = cast(NotifyUsersPayload, kwargs)
@@ -584,6 +611,7 @@ control_message_to_task = {
     "reload_tool_data_tables": reload_tool_data_tables,
     "reload_job_rules": reload_job_rules,
     "admin_job_lock": admin_job_lock,
+    "job_metadata_run_finished": job_metadata_run_finished,
     "reload_sanitize_allowlist": reload_sanitize_allowlist,
     "recalculate_user_disk_usage": recalculate_user_disk_usage,
     "rebuild_toolbox_search_index": rebuild_toolbox_search_index,
@@ -598,6 +626,10 @@ control_message_to_task = {
     "unsubscribe_history_viewer": unsubscribe_history_viewer,
     "reload_tool_source_cache": reload_tool_source_cache,
 }
+
+#: Tasks that also run when they were sent before this process started. They must be safe to
+#: run for work the process has already picked up through its own startup.
+TASKS_VALID_BEFORE_START = {"job_metadata_run_finished"}
 
 
 class GalaxyQueueWorker(ConsumerProducerMixin, threading.Thread):  # type: ignore[misc,unused-ignore]  # kombu < 5.7 is untyped
@@ -691,7 +723,7 @@ class GalaxyQueueWorker(ConsumerProducerMixin, threading.Thread):  # type: ignor
                 handler_start = time.perf_counter() if statsd_client is not None else 0.0
                 try:
                     f = self.task_mapping[body["task"]]
-                    if message.headers.get("epoch", math.inf) > self.epoch:
+                    if message.headers.get("epoch", math.inf) > self.epoch or body["task"] in TASKS_VALID_BEFORE_START:
                         # Message was created after QueueWorker was started, execute
                         log.info(
                             "Instance '%s' received '%s' task, executing now.",

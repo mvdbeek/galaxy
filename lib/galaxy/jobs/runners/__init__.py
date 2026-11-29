@@ -28,7 +28,10 @@ from typing import (
     Union,
 )
 
-from sqlalchemy import select
+from sqlalchemy import (
+    select,
+    update,
+)
 from sqlalchemy.orm import object_session
 
 from galaxy import model
@@ -48,6 +51,10 @@ from galaxy.jobs.runners.util.job_script import (
     DescribesScriptIntegrityChecks,
     job_script,
     write_script,
+)
+from galaxy.metadata.run import (
+    latest_metadata_run,
+    NOT_SENT_MESSAGE,
 )
 from galaxy.model.base import check_database_connection
 from galaxy.objectstore import get_disk_paths
@@ -79,7 +86,6 @@ from galaxy.version import (
     VERSION,
     VERSION_MAJOR,
 )
-from .metadata_tasks import CeleryMetadataTasks
 from .state_handler_factory import build_state_handlers
 
 if TYPE_CHECKING:
@@ -172,11 +178,9 @@ class BaseJobRunner:
                 )
         self.runner_state_handlers = build_state_handlers()
         self._should_stop = False
-        self.metadata_tasks = CeleryMetadataTasks(
-            self.runner_name,
-            lambda work: self.work_queue.put(work),
-            poll_interval=self.app.config.job_runner_monitor_sleep,
-        )
+        # What to call, by job id, once the job's metadata run in celery has ended.
+        self._waiting_for_metadata: dict[int, tuple[Callable[[Any], None], JobState]] = {}
+        self._waiting_for_metadata_lock = threading.Lock()
 
     def start(self):
         for start_method in self.start_methods:
@@ -285,7 +289,6 @@ class BaseJobRunner:
 
     def shutdown(self):
         """Attempts to gracefully shut down the worker threads"""
-        self.metadata_tasks.shutdown()
         self._stop_worker_threads()
         self._join_worker_threads()
 
@@ -586,6 +589,64 @@ class BaseJobRunner:
             extended_metadata_collection="extended" in job_wrapper.metadata_strategy,
         )
 
+    def _set_metadata_in_celery_then(self, job_state: JobStateT, then: Callable[[JobStateT], None]) -> None:
+        """Have celery set the job's metadata, and queue ``then(job_state)`` once that has ended.
+
+        The job's ``JobMetadataRun`` row records where this stands. A job that gets here again
+        after a handler restart finds its row and waits for the run that is already under way.
+        """
+        # galaxy.celery.tasks imports galaxy.jobs, which imports this module.
+        from galaxy.celery.tasks import set_job_metadata_run
+
+        job_wrapper = job_state.job_wrapper
+        job_id = job_wrapper.job_id
+        run = latest_metadata_run(self.sa_session, job_id)
+        if run is None:
+            if self._setup_external_metadata(job_wrapper) is None:
+                then(job_state)
+                return
+            time_limit = int(job_wrapper.get_destination_configuration("metadata_compute_time_limit", 0))
+            run = model.JobMetadataRun(job_id=job_id, time_limit=time_limit or None)
+            self.sa_session.add(run)
+            self.sa_session.commit()
+        with self._waiting_for_metadata_lock:
+            self._waiting_for_metadata[job_id] = (then, job_state)
+        if run.state == model.JobMetadataRun.states.QUEUED:
+            # Also after a restart: the handler may have stopped before it sent the task, and a
+            # second task for a run does nothing.
+            try:
+                log.debug("(%s) Dispatching metadata run %s to celery", job_id, run.id)
+                set_job_metadata_run.delay(run_id=run.id, **self._set_job_metadata_kwargs(job_wrapper))
+            except Exception:
+                log.exception("(%s) Failed to send the task for metadata run %s", job_id, run.id)
+                self.sa_session.execute(
+                    update(model.JobMetadataRun)
+                    .where(
+                        model.JobMetadataRun.id == run.id,
+                        model.JobMetadataRun.state == model.JobMetadataRun.states.QUEUED,
+                    )
+                    .values(state=model.JobMetadataRun.states.FAILED, error=NOT_SENT_MESSAGE)
+                )
+                self.sa_session.commit()
+        # The run may have ended before this thread started to wait for it.
+        self.metadata_run_finished(job_id)
+
+    def metadata_run_finished(self, job_id: int) -> None:
+        """Queue the rest of finishing ``job_id`` if it waits here for a metadata run that has ended."""
+        with self._waiting_for_metadata_lock:
+            if job_id not in self._waiting_for_metadata:
+                return
+        with self.app.model.new_session() as session:
+            run = latest_metadata_run(session, job_id)
+            if run is None or run.state not in model.JobMetadataRun.finished_states:
+                return
+            if run.state == model.JobMetadataRun.states.FAILED:
+                log.error("(%s) Metadata run %s failed: %s\n%s", job_id, run.id, run.error, run.admin_detail)
+        with self._waiting_for_metadata_lock:
+            waiting = self._waiting_for_metadata.pop(job_id, None)
+        if waiting is not None:
+            self.work_queue.put(waiting)
+
     def _handle_metadata_externally(self, job_wrapper: "MinimalJobWrapper", resolve_requirements: bool = False):
         """
         Set metadata externally and wait for it to be set.
@@ -621,18 +682,16 @@ class BaseJobRunner:
     ) -> None:
         """Set metadata externally, then call ``then(job_state)`` to finish the job.
 
-        With a celery metadata strategy this returns once the task is handed to
-        ``self.metadata_tasks``, and a worker thread calls ``then`` when the task is done,
-        whether it succeeded or not. The caller must leave the rest of finishing to ``then``.
+        With a celery metadata strategy this returns once the task is sent, and a worker
+        thread calls ``then`` when the metadata run has ended, whether it succeeded or not.
+        The caller must leave the rest of finishing to ``then``.
         """
         job_wrapper = job_state.job_wrapper
+        if "celery" in job_wrapper.metadata_strategy:
+            self._set_metadata_in_celery_then(job_state, then)
+            return
         external_metadata_script = self._setup_external_metadata(job_wrapper)
         if external_metadata_script is not None:
-            if "celery" in job_wrapper.metadata_strategy:
-                # The task is only tracked in memory. After a restart the runner's recovery finishes
-                # the job again, which sends a new task.
-                self.metadata_tasks.submit(job_state, then, self._set_job_metadata_kwargs(job_wrapper))
-                return
             self._run_external_metadata_script(job_wrapper, external_metadata_script, resolve_requirements)
             log.debug("execution of external set_meta for job %d finished", job_wrapper.job_id)
         then(job_state)

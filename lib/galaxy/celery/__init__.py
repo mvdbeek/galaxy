@@ -1,12 +1,14 @@
 import os
 import uuid
 from collections.abc import Callable
+from concurrent.futures import wait as wait_for_futures
 from functools import (
     lru_cache,
     wraps,
 )
 from multiprocessing import get_context
 from threading import (
+    Event,
     local,
     Lock,
 )
@@ -198,8 +200,21 @@ def setup_worker_pool(sender=None, conf=None, instance=None, **kwargs):
 @worker_shutting_down.connect
 def tear_down_pool(sig, how, exitcode, **kwargs):
     log.debug("shutting down forkserver pool")
+    # Stopping the pool leaves the futures of running work unresolved, so cancel them first.
+    # Their tasks see ``worker_stopping`` and give the work back to the broker.
+    worker_stopping.set()
+    futures = list(running_metadata_futures.values())
+    for future in futures:
+        future.cancel()
+    wait_for_futures(futures, timeout=10)
     celery_app.fork_pool.stop()
     celery_app.fork_pool.join(timeout=5)
+
+
+#: Set once this worker has started to shut down.
+worker_stopping = Event()
+#: The fork pool futures of the job metadata runs this worker is computing, by run id.
+running_metadata_futures: dict[int, "pebble.ProcessFuture[Any]"] = {}
 
 
 class GalaxyTaskFunction(Protocol):

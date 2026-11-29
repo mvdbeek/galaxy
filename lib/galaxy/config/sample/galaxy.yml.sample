@@ -2921,6 +2921,22 @@ galaxy:
   # will be set within a celery task.
   #metadata_strategy: directory
 
+  # Seconds a celery worker may spend setting the metadata of one job's
+  # outputs, for the `directory_celery` and `extended_celery` metadata
+  # strategies. Time the task waits in the queue does not count. When
+  # the limit is reached the computation is stopped and the outputs are
+  # set to the failed metadata state. Set to 0 for no limit. A
+  # destination can override this with a `metadata_compute_time_limit`
+  # parameter.
+  #metadata_compute_time_limit: 3600
+
+  # How often setting a job's metadata in celery may start again after
+  # the process doing it died (for example when it ran out of memory or
+  # its host went down). With the default of 0 the outputs are set to
+  # the failed metadata state the first time that happens. Restarting
+  # celery workers gracefully does not count.
+  #metadata_max_interruptions: 0
+
   # Although it is fairly reliable, setting metadata can occasionally
   # fail.  In these instances, you can choose to retry setting it
   # internally or leave it in a failed state (since retrying internally

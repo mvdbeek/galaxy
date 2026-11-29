@@ -1,15 +1,21 @@
 import datetime
 import json
 from collections.abc import Callable
-from concurrent.futures import TimeoutError
+from concurrent.futures import (
+    CancelledError,
+    TimeoutError,
+)
 from functools import lru_cache
 from pathlib import Path
 from typing import (
     Any,
 )
 from urllib.parse import urlparse
+from uuid import uuid4
 
 from celery import current_task
+from celery.exceptions import Reject
+from pebble import ProcessExpired
 from sqlalchemy import (
     and_,
     create_engine,
@@ -26,6 +32,8 @@ from galaxy import model
 from galaxy.celery import (
     celery_app,
     galaxy_task,
+    running_metadata_futures,
+    worker_stopping,
 )
 from galaxy.config import GalaxyAppConfiguration
 from galaxy.datatypes import sniff
@@ -49,17 +57,28 @@ from galaxy.managers.notification import NotificationManager
 from galaxy.managers.queue_metrics import emit_queue_metrics
 from galaxy.managers.tool_data import ToolDataImportManager
 from galaxy.managers.workflow_completion import WorkflowCompletionManager
+from galaxy.metadata.run import (
+    record_dead_process,
+    record_error,
+    requeue_run,
+    run_job_metadata,
+)
 from galaxy.metadata.set_metadata import set_metadata_portable
 from galaxy.model import (
     DatasetStorageOperationRun,
     DatasetStorageOperationSnapshot,
     Job,
+    JobMetadataRun,
     User,
+    WorkerProcess,
 )
 from galaxy.model.scoped_session import galaxy_scoped_session
 from galaxy.objectstore import BaseObjectStore
 from galaxy.objectstore.caching import check_caches
-from galaxy.queue_worker import GalaxyQueueWorker
+from galaxy.queue_worker import (
+    GalaxyQueueWorker,
+    send_control_task_to_process,
+)
 from galaxy.schema.notifications import NotificationCreateRequest
 from galaxy.schema.storage_operations import StorageOperationRunState
 from galaxy.schema.tasks import (
@@ -238,10 +257,6 @@ def set_job_metadata(
     sa_session: galaxy_scoped_session,
     task_user_id: int | None = None,
 ) -> None:
-    if has_finished(sa_session, job_id):
-        # After a handler restart, recovery sends a new task for a job whose first task may still be queued.
-        log.info("Job %s has finished, not setting its metadata", job_id)
-        return None
     return abort_when_job_stops(
         set_metadata_portable,
         session=sa_session,
@@ -249,6 +264,90 @@ def set_job_metadata(
         tool_job_working_directory=tool_job_working_directory,
         extended_metadata_collection=extended_metadata_collection,
     )
+
+
+@galaxy_task(action="set metadata for job", acks_late=True, reject_on_worker_lost=True, ignore_result=True)
+def set_job_metadata_run(
+    run_id: int,
+    job_id: int,
+    tool_job_working_directory: str,
+    extended_metadata_collection: bool,
+    app: MinimalManagerApp,
+    sa_session: galaxy_scoped_session,
+    task_user_id: int | None = None,
+) -> None:
+    """Compute the metadata of job metadata run ``run_id`` and tell the job's handler it ended.
+
+    The broker delivers this task again if the worker dies before it returns.
+    ``run_job_metadata`` makes that safe.
+    """
+    if worker_stopping.is_set():
+        raise Reject("celery worker is shutting down", requeue=True)
+    time_limit = sa_session.scalar(select(JobMetadataRun.time_limit).where(JobMetadataRun.id == run_id))
+    sa_session.commit()
+    attempt = uuid4().hex
+    future = celery_app.fork_pool.submit(
+        run_job_metadata,
+        None,
+        database_connection=app.config.database_connection,
+        run_id=run_id,
+        job_id=job_id,
+        attempt=attempt,
+        tool_job_working_directory=tool_job_working_directory,
+        extended_metadata_collection=extended_metadata_collection,
+        max_interruptions=app.config.metadata_max_interruptions,
+        time_limit=time_limit,
+    )
+    running_metadata_futures[run_id] = future
+    try:
+        outcome = future.result()
+        log.info("Job %s metadata run %s: %s", job_id, run_id, outcome)
+    except CancelledError:
+        requeue_run(sa_session, run_id, attempt)
+        raise Reject("celery worker is shutting down", requeue=True)
+    except ProcessExpired as e:
+        log.error("Job %s metadata run %s: process died with exit code %s", job_id, run_id, e.exitcode)
+        record_dead_process(sa_session, run_id, attempt, e.exitcode, time_limit)
+    except Exception as e:
+        log.exception("Job %s metadata run %s failed", job_id, run_id)
+        record_error(sa_session, run_id, attempt, e)
+    finally:
+        running_metadata_futures.pop(run_id, None)
+    notify_job_handler(app, sa_session, job_id)
+
+
+def notify_job_handler(app: MinimalManagerApp, sa_session: galaxy_scoped_session, job_id: int) -> None:
+    """Tell the handler of ``job_id`` that a metadata run for it ended.
+
+    The message only wakes the handler up; it reads the outcome from the run's row. This
+    keeps trying while the control queue can't be reached, since a handler that isn't told
+    would only find the run when it next starts.
+    """
+    delay = 1
+    while True:
+        try:
+            handler = sa_session.scalar(select(Job.handler).where(Job.id == job_id))
+            # A handler that moved to another host has its newest heartbeat there.
+            hostname = sa_session.scalar(
+                select(WorkerProcess.hostname)
+                .where(WorkerProcess.server_name == handler)
+                .order_by(WorkerProcess.update_time.desc())
+                .limit(1)
+            )
+            sa_session.commit()
+            if handler is None or hostname is None:
+                log.warning("Job %s has no running handler to tell that its metadata run ended", job_id)
+                return
+            send_control_task_to_process(
+                app, "job_metadata_run_finished", server_name=handler, hostname=hostname, kwargs={"job_id": job_id}
+            )
+            return
+        except Exception:
+            log.exception("Failed to tell the handler of job %s that its metadata run ended, retrying", job_id)
+            if worker_stopping.wait(delay):
+                # The next delivery finds the run finished and sends the message.
+                raise Reject("celery worker is shutting down", requeue=True)
+            delay = min(delay * 2, 60)
 
 
 @galaxy_task(action="set or detect dataset datatype and updates metadata")
@@ -484,19 +583,6 @@ def is_aborted(session: galaxy_scoped_session, job_id: int):
             )
         )
     ).scalar()
-
-
-def has_finished(session: galaxy_scoped_session, job_id: int) -> bool:
-    return bool(
-        session.execute(
-            select(
-                exists(model.Job.state).where(
-                    model.Job.id == job_id,
-                    model.Job.state.in_(model.Job.finished_states),
-                )
-            )
-        ).scalar()
-    )
 
 
 def abort_when_job_stops(function: Callable, session: galaxy_scoped_session, job_id: int, **kwargs) -> Any:
