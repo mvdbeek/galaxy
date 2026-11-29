@@ -1088,6 +1088,8 @@ class MinimalJobWrapper(HasResourceParameters):
         tool: Optional["Tool"] = None,
     ) -> None:
         self.job_id = job.id
+        # Why the job's metadata run in celery failed, None if it did not, by job id.
+        self._failed_metadata_run_errors: dict[int, str | None] = {}
         self.session_id = job.session_id
         self.user_id = job.user_id
         self.app = app
@@ -2244,10 +2246,13 @@ class MinimalJobWrapper(HasResourceParameters):
         """Why the job's metadata run in celery failed, None if it has none or it succeeded."""
         if "celery" not in self.metadata_strategy:
             return None
-        run = latest_metadata_run(self.sa_session, job.id)
-        if run is None or run.state != model.JobMetadataRun.states.FAILED:
-            return None
-        return run.error or "Setting metadata for this job's outputs failed."
+        if job.id not in self._failed_metadata_run_errors:
+            run = latest_metadata_run(self.sa_session, job.id)
+            error = None
+            if run is not None and run.state == model.JobMetadataRun.states.FAILED:
+                error = run.error or "Setting metadata for this job's outputs failed."
+            self._failed_metadata_run_errors[job.id] = error
+        return self._failed_metadata_run_errors[job.id]
 
     def _finish_dataset(
         self,

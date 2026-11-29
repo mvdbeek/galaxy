@@ -611,9 +611,10 @@ class BaseJobRunner:
             self.sa_session.commit()
         with self._waiting_for_metadata_lock:
             self._waiting_for_metadata[job_id] = (then, job_state)
-        if run.state == model.JobMetadataRun.states.QUEUED:
-            # Also after a restart: the handler may have stopped before it sent the task, and a
-            # second task for a run does nothing.
+        if run.state not in model.JobMetadataRun.finished_states:
+            # Also after a restart, when the task of an unfinished run may be gone: the handler
+            # stopped before it sent it, or the broker lost it. A second task waits for a run
+            # that is still being computed, and does nothing once it has ended.
             try:
                 log.debug("(%s) Dispatching metadata run %s to celery", job_id, run.id)
                 set_job_metadata_run.delay(run_id=run.id, **self._set_job_metadata_kwargs(job_wrapper))

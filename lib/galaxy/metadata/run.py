@@ -239,9 +239,15 @@ def _run_locked(
     else:
         signal.setitimer(signal.ITIMER_REAL, 0)
         values = dict(state=states.SUCCEEDED)
-    connection.execute(update(run_table).where(run_table.c.id == run_id).values(**values))
+    # Only while this attempt still owns the run: if the lock was lost with the database
+    # connection, a later delivery may have recorded an outcome already.
+    result = connection.execute(
+        update(run_table)
+        .where(run_table.c.id == run_id, run_table.c.state == states.RUNNING, run_table.c.attempt == attempt)
+        .values(**values)
+    )
     connection.commit()
-    return RunOutcome(values["state"])
+    return RunOutcome(values["state"]) if result.rowcount else RunOutcome.DUPLICATE
 
 
 def latest_metadata_run(session: Session | scoped_session[Session], job_id: int) -> JobMetadataRun | None:
@@ -264,7 +270,8 @@ def record_dead_process(
         error = PROCESS_DIED_MESSAGE
     detail = f"The process setting metadata exited with code {exitcode}"
     if exitcode < 0:
-        detail = f"{detail} (signal {signal.Signals(-exitcode).name})"
+        if -exitcode in signal.valid_signals():
+            detail = f"{detail} (signal {signal.Signals(-exitcode).name})"
         if exitcode == -signal.SIGKILL:
             detail = f"{detail}. It may have run out of memory."
     _fail_run(connection, run_id, attempt, error=error, admin_detail=detail)

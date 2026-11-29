@@ -33,6 +33,7 @@ from galaxy.celery import (
     celery_app,
     galaxy_task,
     running_metadata_futures,
+    running_metadata_futures_lock,
     worker_stopping,
 )
 from galaxy.config import GalaxyAppConfiguration
@@ -281,24 +282,53 @@ def set_job_metadata_run(
     The broker delivers this task again if the worker dies before it returns.
     ``run_job_metadata`` makes that safe.
     """
-    if worker_stopping.is_set():
-        raise Reject("celery worker is shutting down", requeue=True)
+    attempt = uuid4().hex
+    try:
+        _compute_metadata_run(
+            app, sa_session, run_id, job_id, attempt, tool_job_working_directory, extended_metadata_collection
+        )
+    except Reject:
+        raise
+    except Exception as e:
+        # Celery acknowledges a task that raises, and nothing would deliver the run again.
+        log.exception("Job %s metadata run %s failed", job_id, run_id)
+        try:
+            sa_session.rollback()
+            record_error(sa_session, run_id, attempt, e)
+        except Exception:
+            log.exception("Job %s metadata run %s: could not record the failure, trying again", job_id, run_id)
+            worker_stopping.wait(10)
+            raise Reject("could not record the outcome of the metadata run", requeue=True)
+    notify_job_handler(app, sa_session, job_id)
+
+
+def _compute_metadata_run(
+    app: MinimalManagerApp,
+    sa_session: galaxy_scoped_session,
+    run_id: int,
+    job_id: int,
+    attempt: str,
+    tool_job_working_directory: str,
+    extended_metadata_collection: bool,
+) -> None:
     time_limit = sa_session.scalar(select(JobMetadataRun.time_limit).where(JobMetadataRun.id == run_id))
     sa_session.commit()
-    attempt = uuid4().hex
-    future = celery_app.fork_pool.submit(
-        run_job_metadata,
-        None,
-        database_connection=app.config.database_connection,
-        run_id=run_id,
-        job_id=job_id,
-        attempt=attempt,
-        tool_job_working_directory=tool_job_working_directory,
-        extended_metadata_collection=extended_metadata_collection,
-        max_interruptions=app.config.metadata_max_interruptions,
-        time_limit=time_limit,
-    )
-    running_metadata_futures[run_id] = future
+    with running_metadata_futures_lock:
+        if worker_stopping.is_set():
+            raise Reject("celery worker is shutting down", requeue=True)
+        future = celery_app.fork_pool.submit(
+            run_job_metadata,
+            None,
+            database_connection=app.config.database_connection,
+            run_id=run_id,
+            job_id=job_id,
+            attempt=attempt,
+            tool_job_working_directory=tool_job_working_directory,
+            extended_metadata_collection=extended_metadata_collection,
+            max_interruptions=app.config.metadata_max_interruptions,
+            time_limit=time_limit,
+        )
+        running_metadata_futures[attempt] = future
     try:
         outcome = future.result()
         log.info("Job %s metadata run %s: %s", job_id, run_id, outcome)
@@ -306,14 +336,14 @@ def set_job_metadata_run(
         requeue_run(sa_session, run_id, attempt)
         raise Reject("celery worker is shutting down", requeue=True)
     except ProcessExpired as e:
+        # A shutdown that signals the whole process group ends the process before it is cancelled.
+        if worker_stopping.wait(1):
+            requeue_run(sa_session, run_id, attempt)
+            raise Reject("celery worker is shutting down", requeue=True)
         log.error("Job %s metadata run %s: process died with exit code %s", job_id, run_id, e.exitcode)
         record_dead_process(sa_session, run_id, attempt, e.exitcode, time_limit)
-    except Exception as e:
-        log.exception("Job %s metadata run %s failed", job_id, run_id)
-        record_error(sa_session, run_id, attempt, e)
     finally:
-        running_metadata_futures.pop(run_id, None)
-    notify_job_handler(app, sa_session, job_id)
+        running_metadata_futures.pop(attempt, None)
 
 
 def notify_job_handler(app: MinimalManagerApp, sa_session: galaxy_scoped_session, job_id: int) -> None:

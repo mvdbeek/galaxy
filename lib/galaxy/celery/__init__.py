@@ -1,7 +1,6 @@
 import os
 import uuid
 from collections.abc import Callable
-from concurrent.futures import wait as wait_for_futures
 from functools import (
     lru_cache,
     wraps,
@@ -25,6 +24,7 @@ from celery import (
     shared_task,
     Task,
 )
+from celery.exceptions import Reject
 from celery.signals import (
     worker_init,
     worker_shutting_down,
@@ -202,19 +202,21 @@ def tear_down_pool(sig, how, exitcode, **kwargs):
     log.debug("shutting down forkserver pool")
     # Stopping the pool leaves the futures of running work unresolved, so cancel them first.
     # Their tasks see ``worker_stopping`` and give the work back to the broker.
-    worker_stopping.set()
-    futures = list(running_metadata_futures.values())
+    with running_metadata_futures_lock:
+        worker_stopping.set()
+        futures = list(running_metadata_futures.values())
     for future in futures:
         future.cancel()
-    wait_for_futures(futures, timeout=10)
     celery_app.fork_pool.stop()
     celery_app.fork_pool.join(timeout=5)
 
 
 #: Set once this worker has started to shut down.
 worker_stopping = Event()
-#: The fork pool futures of the job metadata runs this worker is computing, by run id.
-running_metadata_futures: dict[int, "pebble.ProcessFuture[Any]"] = {}
+#: The fork pool futures of the job metadata runs this worker is computing, by attempt.
+running_metadata_futures: dict[str, "pebble.ProcessFuture[Any]"] = {}
+#: Held to add a future, and to set ``worker_stopping``, so shutdown sees every future.
+running_metadata_futures_lock = Lock()
 
 
 class GalaxyTaskFunction(Protocol):
@@ -290,6 +292,9 @@ def galaxy_task(
                 message = f"Successfully executed Celery task {desc} {timer}"
                 log.info(message)
                 return rval
+            except Reject as e:
+                log.info("Celery task %s gave its message back to the broker: %s", desc, e.reason)
+                raise
             except Exception:
                 log.exception(f"Celery task execution failed for {desc} {timer} {args}, {kwds}")
                 raise

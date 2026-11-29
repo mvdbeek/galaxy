@@ -3981,6 +3981,10 @@ mapping:
           waits in the queue does not count. When the limit is reached the computation is
           stopped and the outputs are set to the failed metadata state. Set to 0 for no limit.
           A destination can override this with a `metadata_compute_time_limit` parameter.
+          The celery broker must not redeliver unacknowledged tasks sooner than this:
+          RabbitMQ's `consumer_timeout` and a Redis broker's `visibility_timeout` should
+          be longer. The database connection must not go through a transaction-pooling
+          proxy, since the process setting metadata holds a session-level lock.
 
       metadata_max_interruptions:
         type: int
@@ -3991,6 +3995,9 @@ mapping:
           doing it died (for example when it ran out of memory or its host went down).
           With the default of 0 the outputs are set to the failed metadata state the first
           time that happens. Restarting celery workers gracefully does not count.
+          This is noticed when the broker delivers the task again, which RabbitMQ and Redis
+          do when a worker dies. The default database broker does not, and there it is
+          noticed when the job's handler restarts.
 
       retry_metadata_internally:
         type: bool
