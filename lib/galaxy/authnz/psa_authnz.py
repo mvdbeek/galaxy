@@ -382,9 +382,7 @@ class PSAAuthnz(IdentityProvider):
         # Do not persist social-core's own copy of ``next``.
         strategy.session.pop("next", None)
         state = parse_qs(urlparse(redirect.url).query).get("state", [None])[0]
-        flow_state.save(
-            "authentication", strategy.session, identifier=authentication_id(_transaction_state(backend, state))
-        )
+        flow_state.save("authentication", strategy.session, identifier=authentication_id(state))
         return redirect
 
     def callback(self, state_token: str, authz_code: str, trans: "GalaxyWebTransaction", login_redirect_url: str):
@@ -401,8 +399,6 @@ class PSAAuthnz(IdentityProvider):
         strategy = Strategy(trans.request, session, Storage, self.config)
         strategy.flow_state = flow_state
         backend = self._load_backend(strategy, self.config["redirect_uri"])
-        if _transaction_state(backend, state_token) is None:
-            raise InvalidFlow()
         redirect = do_complete(
             backend,
             login=lambda backend, user, social_user: self._login_user(backend, user, social_user),
@@ -623,16 +619,6 @@ class PSAAuthnz(IdentityProvider):
             raise InvalidFlow()
         flow_state = FlowState(trans.sa_session, trans.galaxy_session, self.config["provider"])
         return flow_state.consume("confirmation", confirmation_id)
-
-
-def _transaction_state(backend: "BaseOAuth2", state: str | None) -> str | None:
-    """Return ``state`` if it belongs to an authorization started in the backend's strategy session."""
-    if not state:
-        return None
-    transaction = backend.strategy.session_get(backend.transaction_key(state))
-    if not isinstance(transaction, dict) or transaction.get("state") != state:
-        return None
-    return state
 
 
 class Strategy(BaseStrategy):
