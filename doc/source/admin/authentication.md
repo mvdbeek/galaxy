@@ -353,6 +353,12 @@ The database employs a `galaxy_user` table which records the details of all regi
 
 External OIDC identities are stored in `oidc_user_authnz_tokens` (exposed via `UserAuthnzToken`). Each row links one external identity to one Galaxy user and carries the provider's backend name, the subject identifier (`uid`) issued by the provider, and the access, refresh and ID tokens in `extra_data`.
 
+Each row also records in `id_key` which field of the provider's response the `uid` was taken from, for example `sub` or `email`. A login matches only a row with the same `id_key`. The database migration that added this column (Galaxy 27.0) filled it in with the default key of each provider's backend. If `oidc_config_file` sets the key with a Setter such as `KEYCLOAK_ID_KEY`, rows created before the upgrade carry the default key instead, and logins through that provider no longer find them: users are asked to log in to their Galaxy account and connect the identity, as if it had never been connected. Set those rows to the configured key, for example:
+
+```sql
+UPDATE oidc_user_authnz_tokens SET id_key = 'email' WHERE provider = 'keycloak';
+```
+
 #### Removing or replacing an OIDC provider
 
 Rows in `oidc_user_authnz_tokens` are keyed by the backend name of the provider, which for some providers differs from the name used in `oidc_backends_config_file` (for example `google` is stored as `google-openidconnect`, `lifescience` as `life_science`; `elixir`, `keycloak`, `oidc` and most others are stored unchanged). `SELECT DISTINCT provider FROM oidc_user_authnz_tokens;` shows what your database holds.
