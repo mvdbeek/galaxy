@@ -136,6 +136,59 @@ def test_drop_annotation_indexes(url_factory, legacy_index_names):  # noqa: F811
                 assert LONG_ANNOTATION in session.scalars(select(annotation_model.annotation)).all()
 
 
+def test_id_key_backfill(url_factory):  # noqa: F811
+    expected = {
+        ("keycloak", "subject-1", "sub"),
+        ("okta-openidconnect", "jdoe", "preferred_username"),
+        ("azuread-v2-tenant-oauth2", "jdoe@tenant", "preferred_username"),
+        ("tapis", "tacc:jdoe", "id"),
+        ("google-openidconnect", "jdoe@example.org", "email"),
+        ("google-openidconnect", "1234567890", "sub"),
+        ("unknown-provider", "42", ""),
+    }
+    db_url = url_factory()
+    with create_and_drop_database(db_url), disposing_engine(db_url) as engine:
+        model.Base.metadata.create_all(engine)
+        manager = AlembicManager(engine)
+        manager.stamp_model_head(GXY)
+        alembic.command.downgrade(manager.alembic_cfg, "b9467a8c12de")
+        with engine.begin() as conn:
+            for provider, uid, _ in expected:
+                conn.execute(
+                    text("INSERT INTO oidc_user_authnz_tokens (provider, uid) VALUES (:provider, :uid)"),
+                    {"provider": provider, "uid": uid},
+                )
+
+        manager.upgrade(GXY)
+
+        with engine.connect() as conn:
+            rows = conn.execute(text("SELECT provider, uid, id_key FROM oidc_user_authnz_tokens")).all()
+        assert {tuple(row) for row in rows} == expected
+
+
+def test_custos_tokens_are_migrated_with_id_key(url_factory):  # noqa: F811
+    db_url = url_factory()
+    with create_and_drop_database(db_url), disposing_engine(db_url) as engine:
+        model.Base.metadata.create_all(engine)
+        manager = AlembicManager(engine)
+        manager.stamp_model_head(GXY)
+        # Before the Custos to PSA migration (724237cc4cf0)
+        alembic.command.downgrade(manager.alembic_cfg, "1d1d7bf6ac02")
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO custos_authnz_token (external_user_id, provider, access_token) "
+                    "VALUES ('subject-1', 'keycloak', 'opaque')"
+                )
+            )
+
+        manager.upgrade(GXY)
+
+        with engine.connect() as conn:
+            rows = conn.execute(text("SELECT provider, uid, id_key FROM oidc_user_authnz_tokens")).all()
+        assert [tuple(row) for row in rows] == [("keycloak", "subject-1", "sub")]
+
+
 class TestAlembicManager:
     def test_is_at_revision__one_head_one_revision(self, url_factory):  # noqa: F811
         # Use case: Check if separate tsi database is at a given revision.
