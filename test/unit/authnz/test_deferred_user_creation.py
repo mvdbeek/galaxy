@@ -373,6 +373,33 @@ def test_association_from_before_social_auth_core_6_needs_id_key(
     assert trans.sa_session.query(model.UserAuthnzToken).one().user is existing
 
 
+@pytest.mark.parametrize(
+    "failure,message",
+    [
+        ("unkeyed_association", "could not be safely matched"),
+        ("nonce", "multiple browser tabs"),
+        ("signature", "An error occurred when handling callback"),
+    ],
+)
+def test_callback_failure_message(trans: Any, provider: SimpleNamespace, failure: str, message: str) -> None:
+    if failure == "unkeyed_association":
+        existing = trans.app.user_manager.create(email="verified@example.com", username="existing")
+        trans.sa_session.add(model.UserAuthnzToken(user=existing, provider="keycloak", uid="verified-subject"))
+        trans.sa_session.commit()
+    query = start(trans, provider)
+    if failure == "nonce":
+        provider.nonce = "another-nonce"
+    elif failure == "signature":
+        provider.bad_key = True
+    trans.request = Request.blank(
+        "https://galaxy.example/authnz/keycloak/callback?"
+        + urlencode({"state": query["state"][0], "code": "local-code"})
+    )
+    success, msg, _ = trans.app.authnz_manager.callback("keycloak", query["state"][0], "local-code", trans, "/")
+    assert success is False
+    assert message in msg
+
+
 def test_nonce_from_another_session_is_rejected(trans: Any, provider: SimpleNamespace) -> None:
     # GHSA-h2r5-x5m7-3935: the OIDC nonce must be bound to the flow of the session that started it.
     trans.app.authnz_manager.oidc_backends_config["keycloak"]["require_create_confirmation"] = False
