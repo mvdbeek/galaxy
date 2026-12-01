@@ -91,6 +91,7 @@ def pending(trans, **changes):
         "email": "verified@example.com",
         "username": "Verified Name",
         "uid": "verified-subject",
+        "id_key": "sub",
         "response": {"access_token": "server-access", "refresh_token": "server-refresh"},
     }
     data.update(changes)
@@ -113,6 +114,7 @@ def test_create_user_preserves_identity_tokens_and_activation(trans, activation)
     assert user.active is not activation
     association = trans.sa_session.query(model.UserAuthnzToken).one()
     assert association.uid == "verified-subject"
+    assert association.id_key == "sub"
     assert association.user_id == user.id
     assert association.extra_data["access_token"] == "server-access"
     assert trans.app.user_manager.send_activation_email.call_count == int(activation)
@@ -134,10 +136,20 @@ def test_backend_rejects_confirmation_outside_registration(trans, invalid):
 
 
 @pytest.mark.parametrize(
-    "changes", [{"uid": None}, {"uid": ""}, {"uid": "None"}, {"email": []}, {"username": "!!!"}, {"response": []}]
+    "changes",
+    [
+        {"uid": None},
+        {"uid": ""},
+        {"uid": "None"},
+        {"id_key": None},
+        {"id_key": []},
+        {"email": []},
+        {"username": "!!!"},
+        {"response": []},
+    ],
 )
 def test_invalid_confirmation_identity(changes):
-    data = {"email": "verified@example.com", "username": "verified", "uid": "subject", "response": {}}
+    data = {"email": "verified@example.com", "username": "verified", "uid": "subject", "id_key": "sub", "response": {}}
     data.update(changes)
     with pytest.raises(InvalidFlow):
         _confirmation_identity(data)
@@ -500,7 +512,7 @@ def test_backend_alias_uses_canonical_confirmation_binding(trans):
     manager.oidc_backends_implementation["google"] = "psa"
     identifier = FlowState(trans.sa_session, trans.galaxy_session, "google").save(
         "confirmation",
-        {"email": "verified@example.com", "username": "verified", "uid": "google-sub", "response": {}},
+        {"email": "verified@example.com", "username": "verified", "uid": "google-sub", "id_key": "sub", "response": {}},
     )
     success, _, (_, user) = manager.create_user("google-openidconnect", identifier, trans, "/")
     assert success
