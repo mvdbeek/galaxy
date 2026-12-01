@@ -23,11 +23,15 @@ from sqlalchemy.orm import Session
 from galaxy.exceptions import AuthenticationFailed
 from galaxy.model import (
     GalaxySession,
+    PSANonce,
     PSAPartial,
 )
 
 FLOW_LIFETIME = 600
 FLOW_NAMESPACE = "gxy-flow-"
+# social-core records each OAuth2 authorization start as a nonce in this scope
+# and deletes it when the callback validates the state.
+OAUTH2_STATE_NONCE_SCOPE = "social_core.oauth2."
 FLOW_STEPS = {"authentication": -1, "confirmation": -2}
 FlowPurpose = Literal["authentication", "confirmation"]
 
@@ -169,3 +173,11 @@ class FlowState:
         expired = [record.id for record in records if not self._unexpired(self._decode(record.data), now)]
         if expired:
             self.session.execute(delete(PSAPartial).where(PSAPartial.id.in_(expired)))
+        # The callback that would consume an OAuth2 state nonce must arrive while
+        # its flow record is alive, so a nonce older than that is never consumed.
+        self.session.execute(
+            delete(PSANonce).where(
+                PSANonce.server_url.startswith(OAUTH2_STATE_NONCE_SCOPE),
+                PSANonce.timestamp < now - 2 * FLOW_LIFETIME,
+            )
+        )

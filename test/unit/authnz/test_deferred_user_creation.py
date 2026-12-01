@@ -400,6 +400,20 @@ def test_nonce_is_used_and_consumed_once(trans: Any) -> None:
     assert model.PSANonce.get("scope", "salt") is None
 
 
+def test_abandoned_authorization_nonces_are_pruned(trans: Any, provider: SimpleNamespace) -> None:
+    expired = int(time.time()) - 3600
+    trans.sa_session.add_all(
+        [
+            model.PSANonce("social_core.oauth2.keycloak", expired, "abandoned"),
+            model.PSANonce("another-scope", expired, "kept"),
+        ]
+    )
+    trans.sa_session.commit()
+    query = start(trans, provider)
+    salts = {nonce.salt for nonce in trans.sa_session.query(model.PSANonce)}
+    assert salts == {"kept", query["state"][0]}
+
+
 def test_authentication_state_omits_social_core_next(trans: Any, provider: SimpleNamespace) -> None:
     trans.request = Request.blank(
         "https://galaxy.example/authnz/keycloak/login", POST={"next": "/workflows/login/start"}
