@@ -686,7 +686,7 @@ class TestGalaxyOIDCPKCELoginIntegration(AbstractTestCases.BaseKeycloakIntegrati
 
     def test_oidc_login_with_pkce(self):
         _, response = self._login_via_keycloak(KEYCLOAK_TEST_USERNAME, KEYCLOAK_TEST_PASSWORD, save_cookies=True)
-        assert "authorization code has expired" not in response.text
+        assert "has expired or is invalid" not in response.text
         response = self._get("users/current")
         self._assert_status_code_is(response, 200)
         assert response.json()["email"] == "gxyuser@galaxy.org"
