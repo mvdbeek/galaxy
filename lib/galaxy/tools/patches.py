@@ -1,8 +1,6 @@
 """Galaxy-side wiring of :mod:`galaxy.tool_util.patches`: config to database, and tool patch helpers."""
 
 import os
-import threading
-import weakref
 from typing import (
     cast,
     Optional,
@@ -21,37 +19,18 @@ from galaxy.version import VERSION_MAJOR
 if TYPE_CHECKING:
     from galaxy.config import GalaxyAppConfiguration
 
-# (paths, reproducibility, requirement_changes)
-_Settings = tuple[tuple[str, ...], ReproducibilityLevel, bool]
-
-# Keyed by config object, then settings; weak so configs stay picklable and collectable.
-_databases: "weakref.WeakKeyDictionary[GalaxyAppConfiguration, dict[_Settings, ToolPatchDatabase]]" = (
-    weakref.WeakKeyDictionary()
-)
-_databases_lock = threading.Lock()
-
 
 def tool_patch_database_from_config(config: "GalaxyAppConfiguration") -> Optional[ToolPatchDatabase]:
-    """The configured patch database, or None when ``tool_patch_paths`` is empty.
-
-    Loaded once per config object and settings, so collection changes need a restart.
-    """
-    paths = tuple(config.tool_patch_paths or ())
+    """The configured patch database, or None when ``tool_patch_paths`` is empty."""
+    paths = list(config.tool_patch_paths or ())
     if not paths:
         return None
-    reproducibility = cast(ReproducibilityLevel, config.tool_patch_reproducibility)
-    requirement_changes = bool(config.tool_patch_requirement_changes)
-    settings: _Settings = (paths, reproducibility, requirement_changes)
-    with _databases_lock:
-        databases = _databases.setdefault(config, {})
-        if settings not in databases:
-            databases[settings] = load_tool_patch_database(
-                list(paths),
-                reproducibility=reproducibility,
-                requirement_changes=requirement_changes,
-                galaxy_series=VERSION_MAJOR,
-            )
-        return databases[settings]
+    return load_tool_patch_database(
+        paths,
+        reproducibility=cast(ReproducibilityLevel, config.tool_patch_reproducibility),
+        requirement_changes=bool(config.tool_patch_requirement_changes),
+        galaxy_series=VERSION_MAJOR,
+    )
 
 
 def apply_tool_patches(
