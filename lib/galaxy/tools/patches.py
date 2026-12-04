@@ -9,6 +9,7 @@ from typing import (
 
 from galaxy.tool_util.parser.interface import ToolSource
 from galaxy.tool_util.patches import (
+    BUILTIN,
     load_tool_patch_database,
     ToolPatchDatabase,
 )
@@ -21,8 +22,11 @@ if TYPE_CHECKING:
 
 
 def tool_patch_database_from_config(config: "GalaxyAppConfiguration") -> Optional[ToolPatchDatabase]:
-    """The configured patch database, or None when ``tool_patch_paths`` is empty."""
-    paths = list(config.tool_patch_paths or ())
+    """The configured patch database, or None when ``tool_patch_paths`` is empty.
+
+    Relative collection directories resolve against ``config_dir``, like Galaxy's other config files.
+    """
+    paths = [p if p == BUILTIN else os.path.join(config.config_dir, p) for p in config.tool_patch_paths or ()]
     if not paths:
         return None
     return load_tool_patch_database(
