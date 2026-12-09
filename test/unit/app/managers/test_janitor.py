@@ -590,6 +590,19 @@ class TestModes(JanitorTestCase):
         self.process(self.t0 + 31 * DAY)
         assert not self.refreshed(history).deleted
 
+    @pytest.mark.parametrize("step_down", ["warn_only", "dry_run", "disabled"])
+    def test_stepping_down_stops_due_deletions_before_the_next_sweep(self, step_down):
+        self.configure(reminder_days=0)
+        history = self.stale_history()
+        self.warn_and_dispatch(history)
+        if step_down == "disabled":
+            self.app.config.janitor_enabled = False
+        else:
+            self.configure(mode=step_down, reminder_days=0)
+        self.process(self.t0 + 14 * DAY + 2 * HOUR)
+        assert not self.refreshed(history).deleted
+        assert self.messages("deleted") == []
+
     def test_pause_through_dry_run_lapses_old_warnings(self):
         history = self.stale_history()
         self.warn_and_dispatch(history)
