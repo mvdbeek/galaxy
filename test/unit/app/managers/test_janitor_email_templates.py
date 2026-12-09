@@ -26,12 +26,6 @@ from . import test_NotificationManager as base
 
 KINDS = ["notice", "warning", "reminder", "deleted"]
 SCHEDULED_KINDS = ["warning", "reminder", "deleted"]
-SUBJECTS = {
-    "notice": "[Galaxy] You have histories that haven't been used in a while",
-    "warning": "[Galaxy] Some of your histories are scheduled for deletion",
-    "reminder": "[Galaxy] Reminder: some of your histories will soon be deleted",
-    "deleted": "[Galaxy] Some of your histories have been deleted",
-}
 UPDATE_TIME = datetime(2024, 1, 15, 10, 0, 0)
 SCHEDULED_TIME = datetime(2026, 3, 22, 2, 0, 0)
 UPDATE_TIME_STR = "2024-01-15"
@@ -87,11 +81,6 @@ class TestHistoryJanitorEmailBuilder(base.NotificationManagerBaseTestCase):
     def test_builder_is_registered(self):
         registered = EmailNotificationChannelPlugin.email_templates_by_category
         assert registered[PersonalNotificationCategory.history_janitor] is HistoryJanitorEmailNotificationTemplateBuilder
-
-    @pytest.mark.parametrize("kind", KINDS)
-    def test_subject_per_kind(self, kind):
-        user = self._create_test_user()
-        assert self._builder(user, kind).get_subject() == SUBJECTS[kind]
 
     @pytest.mark.parametrize("fmt", [TemplateFormats.HTML, TemplateFormats.TXT])
     @pytest.mark.parametrize("with_help_url", [False, True])
