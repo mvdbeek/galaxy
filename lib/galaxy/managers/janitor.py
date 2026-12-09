@@ -172,7 +172,7 @@ class HistoryJanitorManager:
 
     @property
     def enabled(self) -> bool:
-        return bool(getattr(self.app_config, "janitor_enabled", False))
+        return self.app_config.janitor_enabled
 
     def effective_mode(self, requested: JanitorMode | None) -> JanitorMode:
         configured = self.config.mode
@@ -186,7 +186,7 @@ class HistoryJanitorManager:
 
     def ensure_enabled(self) -> None:
         if not self.enabled:
-            reason = getattr(self.app_config, "janitor_disabled_reason", None) or "janitor.enable is false"
+            reason = self.app_config.janitor_disabled_reason or "janitor.enable is false"
             raise ConfigDoesNotAllowException(f"History Janitor is not enabled: {reason}")
 
     # ---- locking -------------------------------------------------------------------

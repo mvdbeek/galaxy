@@ -340,7 +340,7 @@ def setup_periodic_tasks(config, celery_app):
         schedule_task("cleanup_expired_notifications", config.expired_notifications_cleanup_interval)
         schedule_task("dispatch_pending_notifications", config.dispatch_notifications_interval)
 
-    if getattr(config, "janitor_enabled", False):
+    if config.janitor_enabled:
         schedule_task("janitor_sweep", config.janitor_config.crontab())
         schedule_task("janitor_process", JANITOR_PROCESS_INTERVAL)
 

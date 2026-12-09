@@ -64,7 +64,7 @@ def _run_response(run: HistoryJanitorRun | None) -> JanitorRunResponse | None:
 def _real_user_id(trans: ProvidesUserContext) -> int | None:
     """The calling admin's user id, or ``None`` for the bootstrap admin key, which has no user row."""
     user = trans.user
-    if user is None or getattr(user, "bootstrap_admin_user", False):
+    if user is None or user.bootstrap_admin_user:
         return None
     user_id: int = user.id
     return user_id
@@ -103,7 +103,7 @@ class FastAPIJanitor:
         manager = self.manager
         return JanitorStatusResponse(
             enabled=manager.enabled,
-            disabled_reason=getattr(manager.app_config, "janitor_disabled_reason", None),
+            disabled_reason=manager.app_config.janitor_disabled_reason,
             config=manager.config.model_dump(mode="json"),
             enforce_since=manager.enforce_since(),
             next_sweep=_next_sweep(manager),

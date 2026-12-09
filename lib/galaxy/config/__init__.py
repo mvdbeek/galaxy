@@ -1412,7 +1412,7 @@ class GalaxyAppConfiguration(GalaxyAppConfigurationAttributes, BaseAppConfigurat
         if self.file_source_temp_dir:
             self.file_source_temp_dir = os.path.abspath(self.file_source_temp_dir)
 
-        loaded_janitor = load_janitor_config(getattr(self, "janitor", None), self)
+        loaded_janitor = load_janitor_config(self.janitor, self)
         self.janitor_config = loaded_janitor.config
         self.janitor_disabled_reason = loaded_janitor.disabled_reason
         self.janitor_enabled = loaded_janitor.enabled

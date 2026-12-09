@@ -1043,7 +1043,7 @@ class HistorySerializer(sharable.SharableModelSerializer, deletable.PurgableSeri
     def serialize_scheduled_deletion_time(self, item, key, **context):
         """When History Janitor will delete this history, or ``None``. Only set in enforce mode."""
         config = self.app.config
-        if not getattr(config, "janitor_enabled", False) or config.janitor_config.mode != "enforce":
+        if not config.janitor_enabled or config.janitor_config.mode != "enforce":
             return None
         # Imported here: the janitor manager imports this module.
         from galaxy.managers.janitor import HistoryJanitorManager

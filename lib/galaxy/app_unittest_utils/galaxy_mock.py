@@ -24,6 +24,7 @@ from galaxy.app import UniverseApplication
 from galaxy.auth import AuthManager
 from galaxy.celery import set_thread_app
 from galaxy.config import CommonConfigurationMixin
+from galaxy.config.janitor import JanitorConfig
 from galaxy.config_watchers import ConfigWatchers
 from galaxy.job_metrics import JobMetrics
 from galaxy.jobs.manager import NoopManager
@@ -231,6 +232,9 @@ class MockAppConfig(GalaxyDataTestConfig, CommonConfigurationMixin):
         self.disable_local_accounts = kwargs.get("disable_local_accounts", False)
         self.fixed_delegated_auth = kwargs.get("fixed_delegated_auth", False)
         self.enable_celery_tasks = False
+        self.janitor_config = JanitorConfig()
+        self.janitor_enabled = False
+        self.janitor_disabled_reason = None
         self.tool_data_path = os.path.join(self.root, "tool-data")
         self.galaxy_data_manager_data_path = self.tool_data_path
         self.tool_dependency_dir = None
