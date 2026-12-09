@@ -24,6 +24,7 @@ from galaxy.config.janitor import (
     JanitorConfig,
     JanitorMode,
 )
+from galaxy.exceptions import RequestParameterInvalidException
 from galaxy.managers.hdas import HDAManager
 from galaxy.managers.histories import HistoryManager
 from galaxy.managers.janitor import HistoryJanitorManager
@@ -633,12 +634,8 @@ class TestModes(JanitorTestCase):
 
     def test_manual_run_cannot_exceed_configured_mode(self):
         self.configure(mode="warn_only")
-        try:
+        with pytest.raises(RequestParameterInvalidException, match="configured mode"):
             self.sweep(self.t0, mode="enforce", triggered_by=self.admin_user.id)
-        except Exception as e:
-            assert "configured mode" in str(e)
-        else:
-            raise AssertionError("expected an error")
 
 
 class TestBouncedEmail(JanitorTestCase):
