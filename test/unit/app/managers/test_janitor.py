@@ -618,6 +618,13 @@ class TestModes(JanitorTestCase):
         assert self.messages() == []
         assert "(manual run)" in self.janitor.build_report(run)
 
+    def test_manual_warn_only_sweep_keeps_enforce_warnings(self):
+        history = self.stale_history()
+        self.warn_and_dispatch(history)
+        self.sweep(self.t0 + 2 * DAY, mode="warn_only", triggered_by=self.admin_user.id)
+        assert [r.state for r in self.records(history)] == [HistoryJanitorState.warned]
+        assert self.janitor.scheduled_deletion_time(self.refreshed(history)) is not None
+
     def test_manual_enforce_sweep_before_period_sends_nothing(self):
         self.stale_history()
         run = self.sweep(self.t0, mode="enforce", triggered_by=self.admin_user.id)

@@ -473,8 +473,9 @@ class HistoryJanitorManager:
             if not dry_run:
                 session.commit()
 
-        # 2. Lapse records that don't belong to the current mode or enforce period.
-        if not dry_run:
+        # 2. Lapse records that don't belong to the current mode or enforce period. A manual
+        # run in a weaker mode is not a mode change, so it leaves open records alone.
+        if not dry_run and not run.manual:
             self._lapse(stats, now, mode, enforce_since)
 
         budget = self.config.max_warnings_per_run or None
