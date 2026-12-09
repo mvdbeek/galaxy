@@ -157,7 +157,7 @@ class TestHistoryJanitorEmailBuilder(base.NotificationManagerBaseTestCase):
     def test_links_to_histories(self):
         user = self._create_test_user()
         html = self._builder(user, "warning").get_body(TemplateFormats.HTML)
-        assert "https://test.galaxy.url/histories/view?id=id0" in html or "/histories/view?id=id0" in html
+        assert "https://test.galaxy.url/histories/view?id=id0" in html
 
     def test_manager_stores_janitor_content(self):
         """The janitor creates its messages through the manager, so datetimes in the content must be storable."""

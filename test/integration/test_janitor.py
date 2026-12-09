@@ -188,7 +188,7 @@ class TestJanitorEnforceIntegration(JanitorIntegrationBase):
 
     def test_unknown_task_rejected(self):
         response = self._run_task("bogus")
-        assert response.status_code in (HTTP_BAD_REQUEST, 422)
+        self._assert_status_code_is(response, HTTP_BAD_REQUEST)
 
 
 class TestJanitorWarnOnlyIntegration(JanitorIntegrationBase):
