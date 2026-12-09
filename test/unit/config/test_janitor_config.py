@@ -1,3 +1,7 @@
+from datetime import (
+    datetime,
+    UTC,
+)
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -211,6 +215,19 @@ def test_disabled_by_default_ignores_missing_prerequisites():
 
 def test_crontab_is_built_from_schedule():
     assert JanitorConfig(schedule="30 3 * * 2").crontab() is not None
+
+
+@pytest.mark.parametrize(
+    "now, expected",
+    [
+        # Wednesday noon: the next Monday 02:00.
+        (datetime(2026, 12, 9, 12, 0, tzinfo=UTC), datetime(2026, 12, 14, 2, 0)),
+        # Monday 01:59: the same day.
+        (datetime(2026, 12, 14, 1, 59, 10, tzinfo=UTC), datetime(2026, 12, 14, 2, 0)),
+    ],
+)
+def test_next_sweep(now, expected):
+    assert JanitorConfig(schedule="0 2 * * 1").next_sweep(now) == expected
 
 
 def test_text_settings_are_stripped_and_blank_means_unset():

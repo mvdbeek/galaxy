@@ -3,8 +3,7 @@
 import logging
 from datetime import (
     datetime,
-    timedelta,
-    timezone,
+    UTC,
 )
 
 from fastapi import (
@@ -14,6 +13,10 @@ from fastapi import (
 )
 
 from galaxy.celery.helpers import async_task_summary
+from galaxy.celery.tasks import (
+    janitor_process,
+    janitor_sweep,
+)
 from galaxy.config.janitor import JanitorMode
 from galaxy.exceptions import RequestParameterInvalidException
 from galaxy.managers.context import ProvidesUserContext
@@ -73,20 +76,7 @@ def _real_user_id(trans: ProvidesUserContext) -> int | None:
 def _next_sweep(manager: HistoryJanitorManager) -> datetime | None:
     if not manager.enabled:
         return None
-    from celery.schedules import crontab
-
-    parsed = manager.config.crontab()
-    utc_schedule = crontab(
-        minute=parsed._orig_minute,
-        hour=parsed._orig_hour,
-        day_of_week=parsed._orig_day_of_week,
-        day_of_month=parsed._orig_day_of_month,
-        month_of_year=parsed._orig_month_of_year,
-        nowfun=lambda: datetime.now(timezone.utc),
-    )
-    now = datetime.now(timezone.utc)
-    next_run: datetime = now + utc_schedule.remaining_estimate(now) + timedelta(seconds=30)
-    return next_run.replace(second=0, microsecond=0, tzinfo=None)
+    return manager.config.next_sweep(datetime.now(UTC))
 
 
 @router.cbv
@@ -142,11 +132,6 @@ class FastAPIJanitor:
         """Runs take the same lock as scheduled runs. Manual runs never start or break an enforce period."""
         self.manager.ensure_enabled()
         effective = self.manager.effective_mode(JanitorMode(mode) if mode else None)
-        from galaxy.celery.tasks import (
-            janitor_process,
-            janitor_sweep,
-        )
-
         celery_task = janitor_sweep if task == SWEEP else janitor_process
         result = celery_task.delay(mode=effective.value, manual=True, triggered_by=_real_user_id(trans))
         return async_task_summary(result)

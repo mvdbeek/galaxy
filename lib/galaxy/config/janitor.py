@@ -7,11 +7,12 @@ holds the defaults and the validation rules; all janitor code reads the parsed
 """
 
 import logging
-from enum import StrEnum
-from typing import (
-    Any,
-    TYPE_CHECKING,
+from datetime import (
+    datetime,
+    timedelta,
 )
+from enum import StrEnum
+from typing import Any
 
 import yaml
 from pydantic import (
@@ -23,8 +24,11 @@ from pydantic import (
     ValidationError,
 )
 
-if TYPE_CHECKING:
+try:
     from celery.schedules import crontab as Crontab
+except ImportError:
+    # galaxy-config does not depend on Celery; the janitor needs it to run at all.
+    Crontab = None
 
 log = logging.getLogger(__name__)
 
@@ -84,11 +88,10 @@ class JanitorConfig(BaseModel):
     @field_validator("schedule")
     @classmethod
     def _schedule_is_cron(cls, value: str) -> str:
-        # Imported here so the galaxy-config package does not depend on Celery.
-        from celery.schedules import crontab
-
+        if Crontab is None:
+            raise ValueError("History Janitor requires Celery")
         try:
-            crontab.from_string(value)
+            Crontab.from_string(value)
         except Exception as e:
             raise ValueError(f"must be a 5-field cron expression ({e})") from e
         return value
@@ -102,10 +105,22 @@ class JanitorConfig(BaseModel):
             )
         return self
 
-    def crontab(self) -> "Crontab":
-        from celery.schedules import crontab
+    def crontab(self) -> Crontab:
+        return Crontab.from_string(self.schedule)
 
-        return crontab.from_string(self.schedule)
+    def next_sweep(self, now: datetime) -> datetime:
+        """Start of the next scheduled sweep after ``now`` (timezone-aware UTC), as naive UTC."""
+        minute, hour, day_of_month, month_of_year, day_of_week = self.schedule.split()
+        schedule = Crontab(
+            minute=minute,
+            hour=hour,
+            day_of_month=day_of_month,
+            month_of_year=month_of_year,
+            day_of_week=day_of_week,
+            nowfun=lambda: now,
+        )
+        next_run: datetime = now + schedule.remaining_estimate(now) + timedelta(seconds=30)
+        return next_run.replace(second=0, microsecond=0, tzinfo=None)
 
 
 class LoadedJanitorConfig(BaseModel):
