@@ -83,7 +83,10 @@ from galaxy.schema.notifications import (
     PersonalNotificationCategory,
 )
 from galaxy.security.idencoding import IdEncodingHelper
-from galaxy.util import now as util_now
+from galaxy.util import (
+    chunk_iterable,
+    now as util_now,
+)
 
 log = logging.getLogger(__name__)
 
@@ -367,7 +370,7 @@ class HistoryJanitorManager:
     def _live_histories(self, history_ids: Iterable[int]) -> dict[int, LiveHistory]:
         ids = list(history_ids)
         live: dict[int, LiveHistory] = {}
-        for chunk in _chunks(ids):
+        for chunk in chunk_iterable(ids, BATCH_SIZE):
             rows = self.sa_session.execute(
                 select(History.id, History.deleted, History.purged, self._live_update_time()).where(
                     History.id.in_(chunk)
@@ -386,7 +389,7 @@ class HistoryJanitorManager:
 
     def _history_details(self, history_ids: list[int]) -> dict[int, tuple[str, datetime, int]]:
         details: dict[int, tuple[str, datetime, int]] = {}
-        for chunk in _chunks(history_ids):
+        for chunk in chunk_iterable(history_ids, BATCH_SIZE):
             rows = self.sa_session.execute(
                 select(History.id, History.name, self._live_update_time(), cast(Any, History.disk_size)).where(
                     History.id.in_(chunk)
@@ -588,7 +591,7 @@ class HistoryJanitorManager:
 
     def _owners(self, history_ids: list[int]) -> dict[int, int]:
         owners: dict[int, int] = {}
-        for chunk in _chunks(history_ids):
+        for chunk in chunk_iterable(history_ids, BATCH_SIZE):
             rows = self.sa_session.execute(select(History.id, History.user_id).where(History.id.in_(chunk)))
             owners.update({history_id: user_id for history_id, user_id in rows if user_id is not None})
         return owners
@@ -1177,11 +1180,6 @@ class HistoryJanitorManager:
         ):
             self._close(record, HistoryJanitorState.touched, now)
         self.sa_session.commit()
-
-
-def _chunks(items: list[int], size: int = BATCH_SIZE) -> Iterator[list[int]]:
-    for start in range(0, len(items), size):
-        yield items[start : start + size]
 
 
 __all__ = (

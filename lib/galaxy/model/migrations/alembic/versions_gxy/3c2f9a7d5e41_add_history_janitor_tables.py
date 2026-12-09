@@ -66,7 +66,6 @@ def upgrade():
                 index=True,
             ),
             Column("size_at_deletion", BigInteger),
-            Column("source", String(32), nullable=False, server_default="janitor"),
             Column("create_time", DateTime),
             Column("update_time", DateTime),
         )

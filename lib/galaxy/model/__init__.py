@@ -13743,14 +13743,6 @@ class HistoryJanitorState(StrEnum):
     error = "error"
 
 
-HISTORY_JANITOR_OPEN_STATES = (
-    HistoryJanitorState.notified,
-    HistoryJanitorState.warned,
-    HistoryJanitorState.awaiting_rewarn,
-    HistoryJanitorState.deleted,
-)
-
-
 class HistoryJanitor(Base):
     """One History Janitor cycle for one history: notice or warning, reminder, deletion, purge.
 
@@ -13781,7 +13773,6 @@ class HistoryJanitor(Base):
         ForeignKey("notification.id", ondelete="SET NULL"), index=True, default=None
     )
     size_at_deletion: Mapped[int | None] = mapped_column(BigInteger, default=None)
-    source: Mapped[str] = mapped_column(String(32), default="janitor", server_default="janitor")
     create_time: Mapped[datetime] = mapped_column(default=now, nullable=True)
     update_time: Mapped[datetime] = mapped_column(default=now, onupdate=now, nullable=True)
 
