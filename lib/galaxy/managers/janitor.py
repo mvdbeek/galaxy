@@ -428,6 +428,17 @@ class HistoryJanitorManager:
                 self._close(record, new_state, now)
         return standing
 
+    def _still_due(self, record: HistoryJanitor, stats: RunStats, now: datetime) -> bool:
+        """Lock ``record`` and re-check its history just before acting on it.
+
+        ``keep`` takes the same row lock, so a history kept or updated since the batch
+        re-check is not deleted or purged. The caller commits.
+        """
+        self.sa_session.refresh(record, with_for_update=True)
+        if record.closed_at is not None:
+            return False
+        return bool(self._recheck([record], stats, now, dry_run=False))
+
     def _close(self, record: HistoryJanitor, state: HistoryJanitorState, now: datetime) -> None:
         record.state = state.value
         record.closed_at = now
@@ -761,8 +772,11 @@ class HistoryJanitorManager:
         self.sa_session.commit()
         by_user: dict[int, list[HistoryJanitor]] = defaultdict(list)
         for record in due:
-            history = record.history
             try:
+                if not self._still_due(record, stats, now):
+                    self.sa_session.commit()
+                    continue
+                history = record.history
                 size = int(history.disk_size or 0)
                 self.history_manager.delete(history, flush=False)
                 record.state = HistoryJanitorState.deleted.value
@@ -802,6 +816,9 @@ class HistoryJanitorManager:
             self.sa_session.commit()
             for record in due:
                 try:
+                    if not self._still_due(record, stats, now):
+                        self.sa_session.commit()
+                        continue
                     self.history_manager.purge(record.history, flush=False, allow_purge_by_system=True)
                     record.state = HistoryJanitorState.purged.value
                     record.purged_at = now
@@ -1149,11 +1166,13 @@ class HistoryJanitorManager:
         now = now or util_now()
         history._update_time = now
         for record in self.sa_session.scalars(
-            select(HistoryJanitor).where(
+            select(HistoryJanitor)
+            .where(
                 HistoryJanitor.history_id == history.id,
                 HistoryJanitor.closed_at.is_(None),
                 HistoryJanitor.state != HistoryJanitorState.deleted,
             )
+            .with_for_update()
         ):
             self._close(record, HistoryJanitorState.touched, now)
         self.sa_session.commit()

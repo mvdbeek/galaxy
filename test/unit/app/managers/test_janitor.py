@@ -8,6 +8,7 @@ from typing import (
     Any,
     cast,
 )
+from unittest import mock
 
 from sqlalchemy import (
     delete,
@@ -428,6 +429,43 @@ class TestReconcile(JanitorTestCase):
         # The kept history is not stale any more, so the next sweep doesn't warn it again.
         self.sweep(self.t0 + 7 * DAY)
         assert len(self.records(history)) == 1
+
+    def test_keep_during_delete_loop_spares_the_history(self):
+        self.configure(reminder_days=0)
+        first = self.stale_history(name="first")
+        second = self.stale_history(name="second")
+        self.warn_and_dispatch(first)
+        delete = self.history_manager.delete
+
+        def owner_keeps_second_while_first_is_deleted(history, **kwargs):
+            if history.id == first.id:
+                self.janitor.keep(self.session.get(History, second.id), now=self.t0 + 14 * DAY + HOUR)
+            return delete(history, **kwargs)
+
+        with mock.patch.object(self.history_manager, "delete", side_effect=owner_keeps_second_while_first_is_deleted):
+            self.process(self.t0 + 14 * DAY + 2 * HOUR)
+        assert self.refreshed(first).deleted
+        assert not self.refreshed(second).deleted
+        assert self.record(second).state == HistoryJanitorState.touched
+
+    def test_restore_during_purge_loop_spares_the_history(self):
+        self.configure(reminder_days=0)
+        first = self.stale_history(name="first")
+        second = self.stale_history(name="second")
+        self.warn_and_dispatch(first)
+        self.process(self.t0 + 14 * DAY + HOUR)
+        purge = self.history_manager.purge
+
+        def owner_restores_second_while_first_is_purged(history, **kwargs):
+            if history.id == first.id:
+                self.history_manager.undelete(self.session.get(History, second.id))
+            return purge(history, **kwargs)
+
+        with mock.patch.object(self.history_manager, "purge", side_effect=owner_restores_second_while_first_is_purged):
+            self.process(self.t0 + 21 * DAY + 2 * HOUR)
+        assert self.refreshed(first).purged
+        assert not self.refreshed(second).purged
+        assert self.record(second).state == HistoryJanitorState.restored
 
     def test_restored_after_deletion(self):
         self.configure(reminder_days=0)
