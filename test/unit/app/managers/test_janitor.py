@@ -10,6 +10,7 @@ from typing import (
 )
 from unittest import mock
 
+import pytest
 from sqlalchemy import (
     delete,
     func,
@@ -23,14 +24,17 @@ from galaxy.config.janitor import (
     JanitorConfig,
     JanitorMode,
 )
+from galaxy.managers.hdas import HDAManager
 from galaxy.managers.histories import HistoryManager
 from galaxy.managers.janitor import HistoryJanitorManager
 from galaxy.managers.notification import NotificationManager
 from galaxy.model import (
+    Dataset,
     GalaxySession,
     Group,
     History,
     HistoryAudit,
+    HistoryDatasetAssociation,
     HistoryJanitor,
     HistoryJanitorRun,
     HistoryJanitorState,
@@ -40,6 +44,7 @@ from galaxy.model import (
     UserGroupAssociation,
     UserNotificationAssociation,
 )
+from galaxy.schema.tasks import PurgeDatasetsTaskRequest
 from galaxy.util import now as util_now
 from .base import BaseTestCase
 
@@ -288,6 +293,31 @@ class TestEnforceTimeline(JanitorTestCase):
         assert record.state == HistoryJanitorState.purged
         assert record.closed_at is not None
         assert self.refreshed(history).purged
+
+    @pytest.mark.parametrize("allow_user_dataset_purge", [True, False])
+    def test_purge_removes_datasets(self, allow_user_dataset_purge):
+        self.app.config.allow_user_dataset_purge = allow_user_dataset_purge
+        self.configure(reminder_days=0)
+        history = self.stale_history()
+        hda_manager = self.app[HDAManager]
+        hda = hda_manager.create(history=history, dataset=hda_manager.dataset_manager.create())
+        self.set_update_time(history, self.t0 - OLD)
+        self.warn_and_dispatch(history)
+        self.process(self.t0 + 14 * DAY + HOUR)
+        self.process(self.t0 + 21 * DAY + 2 * HOUR)
+        assert self.record(history).state == HistoryJanitorState.purged
+        assert self.refreshed(history).purged
+        hda = self.session.get(HistoryDatasetAssociation, hda.id)
+        assert hda.purged
+        assert hda.dataset.purged
+
+    def test_system_purge_of_datasets_ignores_allow_user_dataset_purge(self):
+        self.app.config.allow_user_dataset_purge = False
+        dataset_manager = self.app[HDAManager].dataset_manager
+        dataset = dataset_manager.create()
+        dataset_manager.purge_datasets(PurgeDatasetsTaskRequest(dataset_ids=[dataset.id], allow_purge_by_system=True))
+        self.session.expire_all()
+        assert self.session.get(Dataset, dataset.id).purged
 
     def test_weekly_sweeps_with_short_grace(self):
         self.configure(grace_days=7, reminder_days=3)

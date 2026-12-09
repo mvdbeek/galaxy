@@ -314,15 +314,15 @@ class HistoryManager(sharable.SharableModelManager[model.History], deletable.Pur
         return self.session().scalars(stmt).first()
 
     # .... purgable
-    def purge(self, item, flush=True, **kwargs):
+    def purge(self, item, flush=True, *, allow_purge_by_system: bool = False, **kwargs):
         """
         Purge this history and all HDAs, Collections, and Datasets inside this history.
 
-        ``allow_purge_by_system=True`` skips the ``allow_user_dataset_purge`` check, for
-        purges Galaxy makes on its own behalf (History Janitor), not on a user's request.
+        ``allow_purge_by_system=True`` skips the ``allow_user_dataset_purge`` checks, for
+        purges Galaxy makes on its own behalf, not on a user's request.
         """
         self.error_unless_mutable(item)
-        if not kwargs.get("allow_purge_by_system", False):
+        if not allow_purge_by_system:
             self.hda_manager.dataset_manager.error_unless_dataset_purge_allowed()
         # First purge all the datasets
         if self.app.config.enable_celery_tasks:
@@ -332,6 +332,7 @@ class HistoryManager(sharable.SharableModelManager[model.History], deletable.Pur
             request = PurgeHistoryDatasetsTaskRequest(
                 history_id=item.id,
                 preserve_owner_update_time=preserve_owner_update_time,
+                allow_purge_by_system=allow_purge_by_system,
             )
             user = item.user
             result = purge_history_datasets.delay(request=request, task_user_id=user.id if user else None)
@@ -355,7 +356,7 @@ class HistoryManager(sharable.SharableModelManager[model.History], deletable.Pur
             hdas = [hda for hda in self.session().scalars(stmt) if hda.id in hda_ids]
             # Then remove their files, and purge the outputs of jobs that haven't finished
             for hda in hdas:
-                self.hda_manager.purge(hda, flush=True, **kwargs)
+                self.hda_manager.purge(hda, flush=True, allow_purge_by_system=allow_purge_by_system, **kwargs)
             for hdca in item.dataset_collections:
                 if not hdca.deleted:
                     hdca.deleted = True

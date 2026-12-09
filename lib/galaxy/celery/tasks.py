@@ -279,7 +279,9 @@ def purge_history_datasets(
             user.update_time = now()
             sa_session.commit()
     # Remove underlying dataset files from object store
-    dataset_manager.purge_datasets(PurgeDatasetsTaskRequest(dataset_ids=dataset_ids))
+    dataset_manager.purge_datasets(
+        PurgeDatasetsTaskRequest(dataset_ids=dataset_ids, allow_purge_by_system=request.allow_purge_by_system)
+    )
 
 
 @galaxy_task(ignore_result=True, action="materializing dataset instance")

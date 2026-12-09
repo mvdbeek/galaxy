@@ -77,14 +77,15 @@ class DatasetManager(
     def copy(self, item, **kwargs):
         raise exceptions.NotImplemented("Datasets cannot be copied")
 
-    def purge(self, item, flush=True, user=None, **kwargs):
+    def purge(self, item, flush=True, user=None, *, allow_purge_by_system: bool = False, **kwargs):
         """
         Remove the object_store/file for this dataset from storage and mark
         as purged.
 
         :raises exceptions.ConfigDoesNotAllowException: if the instance doesn't allow
         """
-        self.error_unless_dataset_purge_allowed(item)
+        if not allow_purge_by_system:
+            self.error_unless_dataset_purge_allowed(item)
 
         # the following also marks dataset as purged and deleted
         item.full_delete(user=user)
@@ -101,7 +102,8 @@ class DatasetManager(
         Completely removes a set of object_store/files associated with the datasets from storage and marks them as purged.
         They might not be removed if there are still un-purged associations to the dataset.
         """
-        self.error_unless_dataset_purge_allowed()
+        if not request.allow_purge_by_system:
+            self.error_unless_dataset_purge_allowed()
         for dataset_id in request.dataset_ids:
             dataset: Dataset | None = self.session().get(Dataset, dataset_id)
             if dataset is None:
@@ -395,13 +397,14 @@ class DatasetAssociationManager(
             self.stop_creating_job(item, flush=flush)
         return item
 
-    def purge(self, item: U, flush=True, **kwargs):
+    def purge(self, item: U, flush=True, *, allow_purge_by_system: bool = False, **kwargs):
         """
         Purge this DatasetInstance and the dataset underlying it.
         """
         # error here if disallowed - before jobs are stopped
         # TODO: this check may belong in the controller
-        self.dataset_manager.error_unless_dataset_purge_allowed()
+        if not allow_purge_by_system:
+            self.dataset_manager.error_unless_dataset_purge_allowed()
 
         # We need to ignore a potential flush=False here if jobs are not tracked in the database,
         # so that job cleanup associated with stop_creating_job will see
@@ -415,7 +418,7 @@ class DatasetAssociationManager(
         # more importantly, purge underlying dataset as well
         assert item.dataset
         if item.dataset.user_can_purge:
-            self.dataset_manager.purge(item.dataset, flush=flush, **kwargs)
+            self.dataset_manager.purge(item.dataset, flush=flush, allow_purge_by_system=allow_purge_by_system, **kwargs)
         return item
 
     def by_user(self, user):

@@ -251,7 +251,7 @@ class HDAManager(
         return copy
 
     # .... deletion and purging
-    def purge(self, item, flush=True, **kwargs):
+    def purge(self, item, flush=True, *, allow_purge_by_system: bool = False, **kwargs):
         preserve_owner_update_time = kwargs.get("preserve_owner_update_time", False)
         if self.app.config.enable_celery_tasks:
             from galaxy.celery.tasks import purge_hda
@@ -268,17 +268,29 @@ class HDAManager(
                 ignore_result=not kwargs.get("store_task_result", True),
             )
         else:
-            self._purge(item, flush=flush, preserve_owner_update_time=preserve_owner_update_time)
+            self._purge(
+                item,
+                flush=flush,
+                preserve_owner_update_time=preserve_owner_update_time,
+                allow_purge_by_system=allow_purge_by_system,
+            )
 
-    def _purge(self, hda: HistoryDatasetAssociation, flush: bool = True, preserve_owner_update_time: bool = False):
+    def _purge(
+        self,
+        hda: HistoryDatasetAssociation,
+        flush: bool = True,
+        preserve_owner_update_time: bool = False,
+        allow_purge_by_system: bool = False,
+    ):
         """
         Purge this HDA and the dataset underlying it.
         """
         # super().purge() checks this too, but only after the usage has been decreased
-        self.dataset_manager.error_unless_dataset_purge_allowed()
+        if not allow_purge_by_system:
+            self.dataset_manager.error_unless_dataset_purge_allowed()
         user = hda.history.user if hda.history is not None else None
         self.mark_purged(user, [hda], preserve_owner_update_time=preserve_owner_update_time)
-        super().purge(hda, flush=flush)
+        super().purge(hda, flush=flush, allow_purge_by_system=allow_purge_by_system)
         assert hda.dataset
         hda.dataset.purge_metadata_files(user=user)
         if flush:

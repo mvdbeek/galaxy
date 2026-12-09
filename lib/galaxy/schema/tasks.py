@@ -139,11 +139,13 @@ class CopyDatasetsResponse(Model):
 
 class PurgeDatasetsTaskRequest(Model):
     dataset_ids: list[int]
+    allow_purge_by_system: bool = False
 
 
 class PurgeHistoryDatasetsTaskRequest(Model):
     history_id: int
     preserve_owner_update_time: bool = False
+    allow_purge_by_system: bool = False
 
 
 class TaskState(StrEnum):
