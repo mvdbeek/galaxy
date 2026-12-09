@@ -254,9 +254,7 @@ class HistoryJanitorManager:
         self, kind: str, now: datetime, mode: JanitorMode, manual: bool, triggered_by: int | None
     ) -> HistoryJanitorRun | None:
         session = self.sa_session
-        run = HistoryJanitorRun(
-            kind=kind, started_at=now, mode=mode.value, manual=manual, triggered_by=triggered_by
-        )
+        run = HistoryJanitorRun(kind=kind, started_at=now, mode=mode.value, manual=manual, triggered_by=triggered_by)
         session.add(run)
         session.commit()
         stats = RunStats()
@@ -484,9 +482,7 @@ class HistoryJanitorManager:
         budget = self.config.max_warnings_per_run or None
         if mode == JanitorMode.enforce and enforce_since is None:
             # Only a manual enforce sweep gets here: the period starts at the first scheduled one.
-            stats.notes.append(
-                "No warnings sent: the enforce period starts with the first scheduled enforce sweep."
-            )
+            stats.notes.append("No warnings sent: the enforce period starts with the first scheduled enforce sweep.")
             budget = 0
         # 3. Re-send warnings whose email bounced.
         if mode == JanitorMode.enforce and self.config.skip_on_bounced_email and budget != 0:
@@ -672,11 +668,7 @@ class HistoryJanitorManager:
                     record.email_failures += 1
                 if record.state != HistoryJanitorState.warned:
                     continue
-                if (
-                    failed
-                    and mode == JanitorMode.enforce
-                    and self.config.skip_on_bounced_email
-                ):
+                if failed and mode == JanitorMode.enforce and self.config.skip_on_bounced_email:
                     if record.email_failures <= self.config.bounced_email_retries:
                         record.state = HistoryJanitorState.awaiting_rewarn.value
                         record.warning_dispatched_at = None
@@ -867,7 +859,9 @@ class HistoryJanitorManager:
             )
         return items
 
-    def _scheduled_date(self, kind: HistoryJanitorMessageKind, record: HistoryJanitor, now: datetime) -> datetime | None:
+    def _scheduled_date(
+        self, kind: HistoryJanitorMessageKind, record: HistoryJanitor, now: datetime
+    ) -> datetime | None:
         config = self.config
         if kind == "warning":
             return now + timedelta(days=config.grace_days)
@@ -1041,7 +1035,9 @@ class HistoryJanitorManager:
         if totals.get("deleted_size"):
             lines.append(f"Space in deleted histories: {util.nice_size(totals['deleted_size'])}")
         if totals.get("would_warn_size"):
-            lines.append(f"Dry run: size of histories that would be notified or warned: {util.nice_size(totals['would_warn_size'])}")
+            lines.append(
+                f"Dry run: size of histories that would be notified or warned: {util.nice_size(totals['would_warn_size'])}"
+            )
         if reconciled:
             closed = ", ".join(f"{state}: {count}" for state, count in sorted(reconciled.items()))
             lines.append(f"Records closed on re-check: {closed}")
@@ -1068,7 +1064,8 @@ class HistoryJanitorManager:
             emails = dict(zip(owner_ids, self._user_emails(owner_ids)))
             for history_id in listed:
                 name = details[history_id][0] if history_id in details else "Unknown history"
-                lines.append(f"- {name} (id {history_id}), owner {emails.get(owners.get(history_id), 'unknown')}")
+                owner = emails.get(owners[history_id], "unknown") if history_id in owners else "unknown"
+                lines.append(f"- {name} (id {history_id}), owner {owner}")
         would_warn = (run.stats or {}).get("would_warn_users") or {}
         if would_warn:
             lines += ["", "Dry run: users who would be messaged (first entries):"]
@@ -1090,7 +1087,7 @@ class HistoryJanitorManager:
 
     def _user_emails(self, user_ids: list[int]) -> list[str]:
         rows = self.sa_session.execute(select(User.id, User.email).where(User.id.in_(user_ids)))
-        emails: dict[int, str] = {user_id: email for user_id, email in rows}
+        emails: dict[int, str] = dict(rows.tuples().all())
         return [emails.get(user_id, f"user {user_id}") for user_id in user_ids]
 
     def send_report(self, run: HistoryJanitorRun) -> None:
@@ -1098,9 +1095,7 @@ class HistoryJanitorManager:
         log.info("History Janitor report:\n%s", body)
         recipients = self.report_recipients()
         if not recipients:
-            log.warning(
-                "History Janitor report not emailed: neither janitor.report_emails nor error_email_to is set"
-            )
+            log.warning("History Janitor report not emailed: neither janitor.report_emails nor error_email_to is set")
             return
         subject = f"[Galaxy] History Janitor report ({run.mode})"
         for recipient in recipients:
@@ -1122,7 +1117,9 @@ class HistoryJanitorManager:
         if kind:
             stmt = stmt.where(HistoryJanitorRun.kind == kind)
             count_stmt = count_stmt.where(HistoryJanitorRun.kind == kind)
-        stmt = stmt.order_by(HistoryJanitorRun.started_at.desc(), HistoryJanitorRun.id.desc()).offset(offset).limit(limit)
+        stmt = (
+            stmt.order_by(HistoryJanitorRun.started_at.desc(), HistoryJanitorRun.id.desc()).offset(offset).limit(limit)
+        )
         return list(self.sa_session.scalars(stmt)), self.sa_session.scalar(count_stmt) or 0
 
     def open_record_counts(self) -> dict[str, int]:
@@ -1131,7 +1128,7 @@ class HistoryJanitorManager:
             .where(HistoryJanitor.closed_at.is_(None))
             .group_by(HistoryJanitor.state)
         )
-        return {state: count for state, count in rows}
+        return dict(rows.tuples().all())
 
     # ---- users ---------------------------------------------------------------------
 

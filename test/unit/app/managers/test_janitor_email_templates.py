@@ -80,7 +80,9 @@ class TestHistoryJanitorEmailBuilder(base.NotificationManagerBaseTestCase):
 
     def test_builder_is_registered(self):
         registered = EmailNotificationChannelPlugin.email_templates_by_category
-        assert registered[PersonalNotificationCategory.history_janitor] is HistoryJanitorEmailNotificationTemplateBuilder
+        assert (
+            registered[PersonalNotificationCategory.history_janitor] is HistoryJanitorEmailNotificationTemplateBuilder
+        )
 
     @pytest.mark.parametrize("fmt", [TemplateFormats.HTML, TemplateFormats.TXT])
     @pytest.mark.parametrize("with_help_url", [False, True])

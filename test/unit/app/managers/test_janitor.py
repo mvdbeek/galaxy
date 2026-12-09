@@ -104,12 +104,16 @@ class JanitorTestCase(BaseTestCase):
 
     def set_update_time(self, history: History, when: datetime) -> None:
         self.session.execute(delete(HistoryAudit).where(HistoryAudit.history_id == history.id))
-        self.session.execute(insert(cast(Table, HistoryAudit.__table__)).values(history_id=history.id, update_time=when))
+        self.session.execute(
+            insert(cast(Table, HistoryAudit.__table__)).values(history_id=history.id, update_time=when)
+        )
         self.session.commit()
         self.session.expire_all()
 
     def touch(self, history: History, when: datetime) -> None:
-        self.session.execute(insert(cast(Table, HistoryAudit.__table__)).values(history_id=history.id, update_time=when))
+        self.session.execute(
+            insert(cast(Table, HistoryAudit.__table__)).values(history_id=history.id, update_time=when)
+        )
         self.session.commit()
         self.session.expire_all()
 
