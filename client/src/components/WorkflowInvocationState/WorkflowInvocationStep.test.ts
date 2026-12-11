@@ -4,7 +4,7 @@ import { mount } from "@vue/test-utils";
 import flushPromises from "flush-promises";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { useServerMock } from "@/api/client/__mocks__";
+import { HttpResponse, useServerMock } from "@/api/client/__mocks__";
 import type {
     InvocationState,
     InvocationStep,
@@ -12,6 +12,7 @@ import type {
     WorkflowInvocationElementView,
 } from "@/api/invocations";
 import type { WorkflowStepTyped } from "@/api/workflows";
+import { useInvocationStore } from "@/stores/invocationStore";
 
 import invocationData from "../Workflow/test/json/invocation.json";
 
@@ -46,12 +47,14 @@ async function mountSubworkflowStep(
         state: stepState,
         iterations,
     } as InvocationStep;
-    const stepFetches = { count: 0 };
+    const stepFetches = { count: 0, response: invocationStep, hold: Promise.resolve() };
     server.use(
-        http.get("/api/invocations/steps/{step_id}", ({ response }) => {
+        http.get("/api/invocations/steps/{step_id}", async ({ response }) => {
             stepFetches.count++;
-            return response(200).json(invocationStep);
+            await stepFetches.hold;
+            return response(200).json(stepFetches.response);
         }),
+        http.untyped.post("/api/workflows/build_module", () => HttpResponse.json({})),
     );
     const invocation = {
         ...invocationData,
@@ -67,12 +70,13 @@ async function mountSubworkflowStep(
                 WorkflowInvocationStepHeader: true,
                 GTabs: true,
                 GTab: true,
+                FormDefault: true,
                 SubworkflowAlert: { template: "<div data-description='subworkflow alert' />" },
             },
         },
     });
     await flushPromises();
-    return { wrapper, stepFetches };
+    return { wrapper, stepFetches, invocation, invocationStep };
 }
 
 /** Wait past the step's 3 second poll interval */
@@ -122,6 +126,63 @@ describe("WorkflowInvocationStep", () => {
             const fetchesAfterMount = stepFetches.count;
             await afterPollInterval();
             expect(stepFetches.count).toBe(fetchesAfterMount);
+        });
+
+        it("shows how a loop ended and fetches its outputs, when the invocation's end is seen before the step's", async () => {
+            const running = { iteration: 1, subworkflow_invocation_id: "newest-child", loop_outcome: null };
+            const { wrapper, invocation, invocationStep, stepFetches } = await mountSubworkflowStep(
+                [{ iteration: 0, subworkflow_invocation_id: "first-child", loop_outcome: "continue" }, running],
+                "new",
+                "ready",
+            );
+            expect(wrapper.find(SELECTORS.LOOP_ITERATIONS).text()).toContain("Loop running: iteration 1");
+
+            // The step's details in the store are still those of the running loop.
+            const ended = {
+                ...invocationStep,
+                state: "scheduled",
+                iterations: [invocationStep.iterations[0]!, { ...running, loop_outcome: "stop" }],
+                outputs: { looks: { src: "hda", id: "last-look" } },
+            };
+            stepFetches.response = ended as unknown as InvocationStep;
+            await wrapper.setProps({ invocation: { ...invocation, state: "scheduled", steps: [ended] } } as object);
+            expect(wrapper.find(SELECTORS.LOOP_ITERATIONS).text()).toContain("Loop stopped after 2 iterations");
+            expect(useInvocationStore().getInvocationStepById(invocationStep.id)?.outputs).toEqual({});
+
+            await afterPollInterval();
+            expect(useInvocationStore().getInvocationStepById(invocationStep.id)?.outputs).toEqual(ended.outputs);
+            const fetchesAfterEnd = stepFetches.count;
+            await afterPollInterval();
+            expect(stepFetches.count).toBe(fetchesAfterEnd);
+        });
+
+        it("keeps polling a loop step while the invocation is cancelling, until it is cancelled", async () => {
+            const { wrapper, invocation, stepFetches } = await mountSubworkflowStep(failedLoop, "new", "cancelling");
+            await afterPollInterval();
+            const fetchesWhileCancelling = stepFetches.count;
+            await afterPollInterval();
+            expect(stepFetches.count).toBeGreaterThan(fetchesWhileCancelling);
+
+            await wrapper.setProps({ invocation: { ...invocation, state: "cancelled" } } as object);
+            await afterPollInterval();
+            const fetchesAfterEnd = stepFetches.count;
+            await afterPollInterval();
+            expect(stepFetches.count).toBe(fetchesAfterEnd);
+        });
+
+        it("fetches a loop step again if the invocation ended while the step was being fetched", async () => {
+            const { wrapper, invocation, stepFetches } = await mountSubworkflowStep(failedLoop, "new", "ready");
+            let release = () => {};
+            stepFetches.hold = new Promise((resolve) => (release = resolve));
+            await afterPollInterval();
+            await wrapper.setProps({ invocation: { ...invocation, state: "failed" } } as object);
+            release();
+            await flushPromises();
+            const fetchesBeforeEnd = stepFetches.count;
+            await afterPollInterval();
+            expect(stepFetches.count).toBe(fetchesBeforeEnd + 1);
+            await afterPollInterval();
+            expect(stepFetches.count).toBe(fetchesBeforeEnd + 1);
         });
 
         it("keeps polling an ordinary subworkflow step that is new, whatever the invocation's state", async () => {
