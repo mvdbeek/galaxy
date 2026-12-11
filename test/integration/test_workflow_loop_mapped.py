@@ -5,6 +5,7 @@ loop waits only to read a value or the shape of a collection, so most tests comp
 created with when other jobs ended.
 """
 
+import subprocess
 from collections import Counter
 from datetime import datetime
 from textwrap import indent
@@ -1583,9 +1584,9 @@ class TestSchedulingPasses(BaseLoopTimingTestCase):
         """Run a workflow, counting what each of its scheduling passes does."""
         passes: list[Counter] = []
         processes = []
-        thread = None
+        thread: int | None = None
         invoke, evaluate = WorkflowInvoker.invoke, js_engine.ExpressionWorker.evaluate
-        popen = js_engine.subprocess.Popen
+        popen = subprocess.Popen
 
         def counting_invoke(invoker):
             nonlocal thread
@@ -1621,7 +1622,7 @@ class TestSchedulingPasses(BaseLoopTimingTestCase):
             with (
                 patch.object(WorkflowInvoker, "invoke", counting_invoke),
                 patch.object(js_engine.ExpressionWorker, "evaluate", counting_evaluate),
-                patch.object(js_engine.subprocess, "Popen", counting_popen),
+                patch.object(subprocess, "Popen", counting_popen),
             ):
                 summary = self._run(workflow, inputs)
         finally:

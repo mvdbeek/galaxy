@@ -501,7 +501,7 @@ def worker_starts(monkeypatch):
         starts.append(argv)
         return popen(argv, *args, **kwargs)
 
-    monkeypatch.setattr(js_engine.subprocess, "Popen", start)
+    monkeypatch.setattr(subprocess, "Popen", start)
     return starts
 
 
@@ -616,7 +616,7 @@ def test_shared_worker_that_cannot_be_killed(worker, monkeypatch, short_timeout_
     proc = worker._proc
     with monkeypatch.context() as patch:
         patch.setattr(js_engine, "WORKER_EXIT_SECONDS", 0.1)
-        patch.setattr(js_engine.os, "killpg", refuse)
+        patch.setattr(os, "killpg", refuse)
         patch.setattr(proc, "kill", refuse)
         os.kill(proc.pid, signal.SIGSTOP)
         with pytest.raises(ExpressionWorkerError, match="timed out"):
