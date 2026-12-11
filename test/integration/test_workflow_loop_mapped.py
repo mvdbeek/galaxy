@@ -8,14 +8,19 @@ created with when other jobs ended.
 from collections import Counter
 from datetime import datetime
 from textwrap import indent
+from threading import get_ident
 from typing import Any
 from unittest.mock import patch
 
 import yaml
-from sqlalchemy import select
+from sqlalchemy import (
+    event,
+    select,
+)
 
 from galaxy import model
 from galaxy.workflow.run import WorkflowInvoker
+from galaxy_ext.expressions import js_engine
 from galaxy_test.base.populators import (
     RunJobsSummary,
     wait_on,
@@ -1471,3 +1476,70 @@ steps:
         # Only a step counts its jobs, so a pass that creates any creates those of one step.
         assert sum(created) == 16
         assert max(created) == 1, created
+
+
+class TestSchedulingPasses(BaseLoopTimingTestCase):
+    """What a scheduling pass costs doesn't depend on how many samples wait."""
+
+    SAMPLES = 16
+
+    def _run_counting(self) -> list[Counter]:
+        """Run a loop of samples with 1 to 4 rounds, counting what each of its scheduling passes does."""
+        passes: list[Counter] = []
+        thread = None
+        invoke, evaluate = WorkflowInvoker.invoke, js_engine.ExpressionWorker.evaluate
+        popen = js_engine.subprocess.Popen
+
+        def counting_invoke(invoker):
+            nonlocal thread
+            if thread is not None:
+                return invoke(invoker)
+            thread = get_ident()
+            passes.append(Counter())
+            try:
+                return invoke(invoker)
+            finally:
+                thread = None
+
+        def counting_evaluate(*args, **kwargs):
+            passes[-1]["evaluations"] += 1
+            return evaluate(*args, **kwargs)
+
+        def counting_popen(*args, **kwargs):
+            if thread == get_ident():
+                passes[-1]["processes"] += 1
+            return popen(*args, **kwargs)
+
+        def count_statement(conn, cursor, statement, *args):
+            if thread == get_ident():
+                if statement.startswith("INSERT INTO job "):
+                    passes[-1]["jobs"] += 1
+                elif statement.startswith("SELECT"):
+                    passes[-1]["reads"] += 1
+
+        event.listen(self._app.model.engine, "after_cursor_execute", count_statement)
+        try:
+            with (
+                patch.object(WorkflowInvoker, "invoke", counting_invoke),
+                patch.object(js_engine.ExpressionWorker, "evaluate", counting_evaluate),
+                patch.object(js_engine.subprocess, "Popen", counting_popen),
+            ):
+                values = {f"s{i:02}": 99 - i % 4 for i in range(self.SAMPLES)}
+                summary = self._run(mapped_loop(when="$(inputs.i1 < 100)"), {"i1": int_list(**values)}, wait=True)
+        finally:
+            event.remove(self._app.model.engine, "after_cursor_execute", count_statement)
+        assert len(self._jobs(summary.history_id, "expression_add_int")) == sum(1 + i % 4 for i in range(self.SAMPLES))
+        return passes
+
+    def test_one_expression_process_per_pass(self):
+        passes = self._run_counting()
+        assert passes[0]["evaluations"] >= self.SAMPLES
+        # One evaluation before each round and one after it.
+        assert sum(each["evaluations"] for each in passes) == self.SAMPLES + sum(1 + i % 4 for i in range(self.SAMPLES))
+        assert max(each["processes"] for each in passes) == 1
+
+    def test_waiting_samples_are_read_together(self):
+        passes = self._run_counting()
+        for each in passes:
+            # Reading again what the other samples wait for, after each job is created, takes more.
+            assert each["reads"] <= 40 + 17 * each["evaluations"] + 24 * each["jobs"], each

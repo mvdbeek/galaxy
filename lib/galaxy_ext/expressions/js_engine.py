@@ -58,7 +58,7 @@ WORKER_SCRIPT = os.path.abspath(sandbox_worker.__file__)
 # hard-killed, so the QuickJS timeout normally fires first with a clean error.
 SUBPROCESS_GRACE_SECONDS = 10.0
 
-# How long a worker that served several programs gets to exit before it is killed.
+# How long a worker that closed its output gets to exit, with a code that tells why, before it is killed.
 WORKER_EXIT_SECONDS = 1.0
 
 # Config values that select the built-in bubblewrap recipe instead of a literal command.
@@ -289,26 +289,17 @@ class ExpressionWorker:
             proc = self._start(argv)
             output = self._exchange(proc, request, time.monotonic() + timeout + SUBPROCESS_GRACE_SECONDS)
         except OSError as e:
-            self._discard()
+            self.close()
             raise ExpressionWorkerError(f"Could not run expression worker: {e}") from e
         except BaseException:
             # Whatever the worker still sends would be taken for the response to the next program.
-            self._discard()
+            self.close()
             raise
         return _decode_response(output)
 
-    def close(self) -> None:
-        if self._proc and self._proc.stdin:
-            try:
-                self._proc.stdin.close()
-                self._proc.wait(WORKER_EXIT_SECONDS)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-        self._discard()
-
     def _start(self, argv: list[str]) -> "subprocess.Popen[bytes]":
         if self._proc and (self._argv != argv or self._proc.poll() is not None):
-            self._discard()
+            self.close()
         if self._proc is None:
             self._argv = argv
             # A file, as a worker could fill a pipe that nobody reads.
@@ -366,7 +357,7 @@ class ExpressionWorker:
             raise ExpressionWorkerError("Malformed response from expression worker")
         return bytes(received[MESSAGE_LENGTH.size :])
 
-    def _discard(self) -> None:
+    def close(self) -> None:
         proc, self._proc = self._proc, None
         stderr, self._stderr = self._stderr, None
         if proc:

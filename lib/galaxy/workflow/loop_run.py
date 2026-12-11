@@ -7,12 +7,17 @@ the next test and the next inputs, can be read. A loop that isn't mapped over ha
 Nothing else waits. A round is scheduled while jobs of earlier rounds still run, as its jobs wait
 for their inputs, and the outputs of the loop's last round are created before it is known which
 round that is, so that the steps after the loop are scheduled too (see ``_LastRoundOutputs``).
+
+Every job that is created commits, after which each record has to be read from the database again. A
+scheduling pass therefore first tests all samples, on records that a few queries read, and then
+schedules the rounds.
 """
 
 import logging
 import re
 from collections import defaultdict
 from collections.abc import (
+    Callable,
     Iterable,
     Iterator,
 )
@@ -108,8 +113,7 @@ class LoopSample:
     when_value: bool | None
     rounds: list[WorkflowInvocationLoopRound] = field(default_factory=list)
     inputs_by_round: dict[int, dict[str, Any]] = field(default_factory=dict)
-    # Whether nothing is left to do. Not read from the rounds each time: every job that is created commits,
-    # after which each round has to be read from the database again.
+    # Whether nothing is left to do. Not read from the rounds each time, see the top of this module.
     finished: bool = False
 
     @property
@@ -180,17 +184,7 @@ class LoopRun:
     def run(self) -> None:
         self._start_invocation()
         samples = self._load_samples()
-        for sample in samples:
-            if sample.finished:
-                continue
-            if not self._may_schedule_jobs():
-                break
-            try:
-                self._advance(sample)
-            except modules.DelayedWorkflowEvaluation as delay:
-                self.progress.record_delay(delay)
-            except modules.FailWorkflowEvaluation as failure:
-                self._fail_sample(sample, failure)
+        self._advance([sample for sample in samples if not sample.finished])
         outputs = _LastRoundOutputs(self, samples).outputs() if self._last_round_only else self._all_outputs(samples)
         self.progress.outputs[self.step.id] = outputs
         if not all(sample.finished for sample in samples) or STEP_OUTPUT_DELAYED in outputs.values():
@@ -247,6 +241,22 @@ class LoopRun:
     def _load_samples(self) -> list[LoopSample]:
         samples = list(self._samples())
         by_index = {sample.index: sample for sample in samples}
+        for loop_round in self._read_rounds():
+            by_index[loop_round.element_index].rounds.append(loop_round)
+        for sample in samples:
+            sample.check_finished()
+        # The rounds whose outputs tell what comes next: the newest, what it was fed from, and the first.
+        self._read_step_outputs(
+            loop_round
+            for sample in samples
+            if sample.rounds and not sample.finished
+            for loop_round in (sample.rounds[0], *sample.rounds[-2:])
+        )
+        if self.parent_round is None and not any(sample.rounds for sample in samples):
+            self._record_invocation_inputs()
+        return samples
+
+    def _read_rounds(self) -> list[WorkflowInvocationLoopRound]:
         # Rounds and step records of this pass are read back by the queries on them.
         self.sa_session.flush()
         statement = (
@@ -257,22 +267,7 @@ class LoopRun:
             )
             .order_by(WorkflowInvocationLoopRound.iteration)
         )
-        for loop_round in self.sa_session.scalars(statement):
-            by_index[loop_round.element_index].rounds.append(loop_round)
-        for sample in samples:
-            sample.check_finished()
-        # The rounds whose outputs tell what comes next: the newest, what it was fed from, and the first.
-        self._read_step_outputs(
-            {
-                loop_round.id
-                for sample in samples
-                if sample.rounds and not sample.finished
-                for loop_round in (sample.rounds[0], *sample.rounds[-2:])
-            }
-        )
-        if self.parent_round is None and not any(sample.rounds for sample in samples):
-            self._record_invocation_inputs()
-        return samples
+        return list(self.sa_session.scalars(statement))
 
     def _samples(self) -> Iterator[LoopSample]:
         if self.collection_info is None:
@@ -318,46 +313,84 @@ class LoopRun:
             return False
         return True
 
-    def _advance(self, sample: LoopSample) -> None:
-        """Schedule what can be scheduled of a sample's rounds, and start its next ones."""
+    def _advance(self, samples: list[LoopSample]) -> None:
+        """Schedule what can be scheduled of the samples' rounds, and start their next ones."""
+        # A round that isn't scheduled yet is, before the test that follows it.
+        to_test = [sample for sample in samples if not sample.rounds or sample.rounds[-1].state != RoundState.READY]
+        tried: set[int] = set()
+        while True:
+            for sample in to_test:
+                self._advance_sample(sample, self._test)
+            ready = [
+                (sample, loop_round)
+                for sample in samples
+                if not sample.failed
+                for loop_round in sample.rounds
+                if loop_round.state == RoundState.READY and loop_round.id not in tried
+            ]
+            # Scheduling them creates jobs.
+            to_test = []
+            for sample, loop_round in ready:
+                if not self._may_schedule_jobs():
+                    break
+                if sample.failed:
+                    continue
+                tried.add(loop_round.id)
+                last = loop_round is sample.rounds[-1]
+                if self._advance_sample(sample, self._schedule_round, loop_round) and last:
+                    to_test.append(sample)
+            if tried:
+                self._read_rounds()
+            if not to_test:
+                break
+        # For the outputs of the loop.
+        self._read_step_outputs(sample.rounds[-1] for sample in samples if sample.decided)
+
+    def _advance_sample(self, sample: LoopSample, advance: Callable[..., None], *args: Any) -> bool:
+        try:
+            advance(sample, *args)
+            return True
+        except modules.DelayedWorkflowEvaluation as delay:
+            self.progress.record_delay(delay)
+        except modules.FailWorkflowEvaluation as failure:
+            self._fail_sample(sample, failure)
+        return False
+
+    def _test(self, sample: LoopSample) -> None:
+        """Evaluate whether a sample's next round runs, and what on. Commits nothing."""
         if sample.failed:
             raise loop_failure(self.step, "The loop failed.")
+        if sample.decided:
+            return
         if not sample.rounds:
             self._new_round(sample, None)
-        for loop_round in sample.rounds[:-1]:
-            if loop_round.state == RoundState.READY:
-                self._schedule_round(sample, loop_round)
-        while True:
-            loop_round = sample.rounds[-1]
-            if loop_round.state == RoundState.NEW:
-                run_first = sample.when_value is not False and self._evaluate_when(self._round_inputs(sample, 0))
-                if not run_first:
-                    loop_round.loop_outcome = LoopOutcome.SKIPPED
-                loop_round.state = RoundState.READY
-                # Collections of a sample get their own history item only now that the round runs.
-                sample.inputs_by_round.clear()
-            if loop_round.state == RoundState.READY:
-                self._schedule_round(sample, loop_round)
-            if sample.decided:
-                return
-            inputs = self._round_inputs(sample, loop_round.iteration)
-            outputs = self._round_outputs(loop_round)
-            next_inputs = next_iteration_inputs(self.step, self.loop, inputs, outputs, self._evaluate_value_from)
-            if not self._evaluate_when(next_inputs):
-                loop_round.loop_outcome = LoopOutcome.STOP
-                return
-            if self.progress.invocation_stopping(self.trans):
-                raise modules.DelayedWorkflowEvaluation(why="Invocation is stopping, no new loop round started.")
-            if not self._may_schedule_jobs():
-                raise modules.DelayedWorkflowEvaluation(why="Not all rounds started.", inherited=True)
-            maximum = self.trans.app.config.workflow_loop_max_iterations
-            if loop_round.iteration + 1 >= maximum:
-                loop_round.loop_outcome = LoopOutcome.LIMIT
-                raise loop_failure(self.step, f"Loop reached the limit of {maximum} iterations set by the server.")
-            check_feedback(self.step, self.loop, self._round_inputs(sample, 0), next_inputs)
-            loop_round.loop_outcome = LoopOutcome.CONTINUE
-            references = {name: _reference(next_inputs[name], outputs, inputs) for name in self.loop.inputs}
-            sample.inputs_by_round[self._new_round(sample, references).iteration] = next_inputs
+        loop_round = sample.rounds[-1]
+        if loop_round.state == RoundState.NEW:
+            run_first = sample.when_value is not False and self._evaluate_when(self._round_inputs(sample, 0))
+            if not run_first:
+                loop_round.loop_outcome = LoopOutcome.SKIPPED
+            loop_round.state = RoundState.READY
+            # Collections of a sample get their own history item only now that the round runs.
+            sample.inputs_by_round.clear()
+            return
+        inputs = self._round_inputs(sample, loop_round.iteration)
+        outputs = self._round_outputs(loop_round)
+        next_inputs = next_iteration_inputs(self.step, self.loop, inputs, outputs, self._evaluate_value_from)
+        if not self._evaluate_when(next_inputs):
+            loop_round.loop_outcome = LoopOutcome.STOP
+            return
+        if self.progress.invocation_stopping(self.trans):
+            raise modules.DelayedWorkflowEvaluation(why="Invocation is stopping, no new loop round started.")
+        if not self._may_schedule_jobs():
+            raise modules.DelayedWorkflowEvaluation(why="Not all rounds started.", inherited=True)
+        maximum = self.trans.app.config.workflow_loop_max_iterations
+        if loop_round.iteration + 1 >= maximum:
+            loop_round.loop_outcome = LoopOutcome.LIMIT
+            raise loop_failure(self.step, f"Loop reached the limit of {maximum} iterations set by the server.")
+        check_feedback(self.step, self.loop, self._round_inputs(sample, 0), next_inputs)
+        loop_round.loop_outcome = LoopOutcome.CONTINUE
+        references = {name: _reference(next_inputs[name], outputs, inputs) for name in self.loop.inputs}
+        sample.inputs_by_round[self._new_round(sample, references).iteration] = next_inputs
 
     def _loop_scope(self, sample: LoopSample, loop_round: WorkflowInvocationLoopRound) -> LoopScope:
         # In a loop that isn't mapped over, that of the loop around it.
@@ -380,8 +413,8 @@ class LoopRun:
         )
 
     def _schedule_round(self, sample: LoopSample, loop_round: WorkflowInvocationLoopRound) -> None:
-        if not self._may_schedule_jobs():
-            raise modules.DelayedWorkflowEvaluation(why="Not all rounds scheduled.", inherited=True)
+        if loop_round.iteration > 0 and self.progress.invocation_stopping(self.trans):
+            raise modules.DelayedWorkflowEvaluation(why="Invocation is stopping, no loop round scheduled.")
         inputs = self._round_inputs(sample, loop_round.iteration)
         invoker = self.progress.loop_round_invoker(
             self.trans,
@@ -578,12 +611,12 @@ class LoopRun:
 
     def _recorded_step_outputs(self, loop_round: WorkflowInvocationLoopRound) -> dict[tuple[int, str], Any]:
         if loop_round.id not in self.step_outputs_by_round:
-            self._read_step_outputs([loop_round.id])
+            self._read_step_outputs([loop_round])
         return self.step_outputs_by_round[loop_round.id]
 
-    def _read_step_outputs(self, round_ids: Iterable[int]) -> None:
+    def _read_step_outputs(self, rounds: Iterable[WorkflowInvocationLoopRound]) -> None:
         """Read back what the steps of rounds put out, in as many queries for many rounds as for one."""
-        by_round: dict[int, dict[tuple[int, str], Any]] = {round_id: {} for round_id in round_ids}
+        by_round: dict[int, dict[tuple[int, str], Any]] = {loop_round.id: {} for loop_round in rounds}
         if not by_round:
             return
         records = self.sa_session.scalars(
@@ -632,6 +665,12 @@ class LoopRun:
             for sample in samples:
                 self._finish(sample)
             return recorded
+        self._read_step_outputs(
+            loop_round
+            for sample in samples
+            for loop_round in sample.rounds
+            if loop_round.id not in self.step_outputs_by_round
+        )
         for sample in samples:
             if sample.failed:
                 raise loop_failure(self.step, f"The loop of sample '{':'.join(sample.identifiers)}' failed.")
