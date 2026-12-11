@@ -7,6 +7,7 @@ This engine registers with ``cwl_utils`` so full JavaScript evaluations use the
 worker while simple parameter references continue to resolve in Python.
 """
 
+import contextlib
 import functools
 import json
 import logging
@@ -58,8 +59,8 @@ WORKER_SCRIPT = os.path.abspath(sandbox_worker.__file__)
 # hard-killed, so the QuickJS timeout normally fires first with a clean error.
 SUBPROCESS_GRACE_SECONDS = 10.0
 
-# How long a worker that closed its output gets to exit, with a code that tells why, before it is killed.
-WORKER_EXIT_SECONDS = 1.0
+# How long a worker that is done gets to exit by itself, with its wrapper, before it is killed.
+WORKER_EXIT_SECONDS = 5.0
 
 # Config values that select the built-in bubblewrap recipe instead of a literal command.
 BUBBLEWRAP_KEYWORDS = frozenset({"bubblewrap", "bwrap"})
@@ -82,6 +83,10 @@ log = logging.getLogger(__name__)
 
 class ExpressionWorkerError(JavascriptException):
     """The worker failed to evaluate a program, for reasons other than the program raising."""
+
+
+class ExpressionWorkerExited(ExpressionWorkerError):
+    """The worker ended without responding."""
 
 
 def _bubblewrap_command(bwrap: str) -> tuple[str, ...]:
@@ -236,16 +241,21 @@ def _kill(proc: "subprocess.Popen[bytes]") -> None:
     except ProcessLookupError:
         pass
     except PermissionError:
-        # macOS raises this, too, when all that is left of the group has ended.
+        # A wrapper that runs as another user. macOS raises this, too, when all that is left of the
+        # group has ended.
         if proc.poll() is None:
-            proc.kill()
-    proc.wait()
+            with contextlib.suppress(PermissionError):
+                proc.kill()
+    try:
+        proc.wait(WORKER_EXIT_SECONDS)
+    except subprocess.TimeoutExpired:
+        log.warning("Could not end expression worker process %s", proc.pid)
 
 
-def _exit_error(returncode: int | None, stderr: IO[bytes]) -> ExpressionWorkerError:
+def _exit_error(returncode: int | None, stderr: IO[bytes]) -> ExpressionWorkerExited:
     stderr.seek(0)
     detail = stderr.read(500).decode("utf-8", "replace").strip()
-    return ExpressionWorkerError(f"Expression worker exited with code {returncode}: {detail}")
+    return ExpressionWorkerExited(f"Expression worker exited with code {returncode}: {detail}")
 
 
 def _decode_response(output: bytes) -> CWLOutputType:
@@ -270,8 +280,7 @@ class ExpressionWorker:
     Each program runs in its own QuickJS context and with its own time and memory limits, but
     in the same process. A program that breaks out of QuickJS could therefore tamper with those
     that come after it: share a worker only between programs of one user and one purpose. A
-    worker that fails in any way is thrown away, and the next program gets a new one. For use by
-    one thread.
+    worker that ends, hangs or doesn't keep to the protocol is replaced. For use by one thread.
     """
 
     def __init__(self) -> None:
@@ -285,21 +294,30 @@ class ExpressionWorker:
         """Run JS as :func:`evaluate_program` does."""
         request = _encode_request(program, timeout)
         argv = [*(sandbox_command or ()), sys.executable, WORKER_SCRIPT, SERVE_FLAG]
+        used = self._proc
+        try:
+            return _decode_response(self._request(argv, request, timeout))
+        except ExpressionWorkerExited:
+            if used is None:
+                raise
+            # Maybe a limit that the wrapper sets for a process, used up by the programs before this one.
+            return _decode_response(self._request(argv, request, timeout))
+
+    def _request(self, argv: list[str], request: bytes, timeout: float) -> bytes:
         try:
             proc = self._start(argv)
-            output = self._exchange(proc, request, time.monotonic() + timeout + SUBPROCESS_GRACE_SECONDS)
+            return self._exchange(proc, request, time.monotonic() + timeout + SUBPROCESS_GRACE_SECONDS)
         except OSError as e:
-            self.close()
+            self._end(kill=True)
             raise ExpressionWorkerError(f"Could not run expression worker: {e}") from e
         except BaseException:
             # Whatever the worker still sends would be taken for the response to the next program.
-            self.close()
+            self._end(kill=True)
             raise
-        return _decode_response(output)
 
     def _start(self, argv: list[str]) -> "subprocess.Popen[bytes]":
         if self._proc and (self._argv != argv or self._proc.poll() is not None):
-            self.close()
+            self._end()
         if self._proc is None:
             self._argv = argv
             # A file, as a worker could fill a pipe that nobody reads.
@@ -358,13 +376,23 @@ class ExpressionWorker:
         return bytes(received[MESSAGE_LENGTH.size :])
 
     def close(self) -> None:
+        self._end()
+
+    def _end(self, kill: bool = False) -> None:
         proc, self._proc = self._proc, None
         stderr, self._stderr = self._stderr, None
         if proc:
-            _kill(proc)
+            # The worker exits once its stdin is closed, so that a wrapper can clean up.
             for pipe in (proc.stdin, proc.stdout):
                 if pipe:
                     pipe.close()
+            try:
+                if not kill:
+                    proc.wait(WORKER_EXIT_SECONDS)
+            except subprocess.TimeoutExpired:
+                kill = True
+            if kill:
+                _kill(proc)
         if stderr:
             stderr.close()
 

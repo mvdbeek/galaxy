@@ -584,6 +584,48 @@ def test_shared_worker_that_died_is_replaced(worker, worker_starts):
     assert len(worker_starts) == 2
 
 
+def test_shared_worker_that_reaches_a_process_limit_is_replaced(worker, worker_starts):
+    # An isolation command may limit what a process can use, which all its programs count towards.
+    busy = "var end = Date.now() + 300; while (Date.now() < end) {} JSON.stringify(1)"
+    sandbox = ["sh", "-c", 'ulimit -t 1; exec "$@"', "sh"]
+    assert [worker.evaluate(busy, sandbox_command=sandbox) for _ in range(6)] == [1] * 6
+    assert 2 <= len(worker_starts) < 6
+
+
+def test_shared_worker_that_always_exits_is_a_worker_error(worker, worker_starts):
+    sandbox = ["sh", "-c", "head -c 8 > /dev/null; exit 3"]
+    with pytest.raises(ExpressionWorkerError, match="exited with code 3"):
+        worker.evaluate("JSON.stringify(1)", sandbox_command=sandbox)
+    assert len(worker_starts) == 1
+
+
+def test_shared_worker_lets_its_wrapper_clean_up(worker, tmp_path):
+    cleaned_up = tmp_path / "cleaned_up"
+    sandbox = ["sh", "-c", f'trap "touch {cleaned_up}" EXIT; "$@"', "sh"]
+    assert worker.evaluate("JSON.stringify(1)", sandbox_command=sandbox) == 1
+    worker.close()
+    assert cleaned_up.exists()
+
+
+def test_shared_worker_that_cannot_be_killed(worker, monkeypatch, short_timeout_grace):
+    # As for an isolation command that runs as another user.
+    def refuse(*args):
+        raise PermissionError()
+
+    worker.evaluate("JSON.stringify(1)")
+    proc = worker._proc
+    with monkeypatch.context() as patch:
+        patch.setattr(js_engine, "WORKER_EXIT_SECONDS", 0.1)
+        patch.setattr(js_engine.os, "killpg", refuse)
+        patch.setattr(proc, "kill", refuse)
+        os.kill(proc.pid, signal.SIGSTOP)
+        with pytest.raises(ExpressionWorkerError, match="timed out"):
+            worker.evaluate("JSON.stringify(2)", timeout=0.1)
+    os.killpg(proc.pid, signal.SIGKILL)
+    proc.wait()
+    assert worker.evaluate("JSON.stringify(42)") == 42
+
+
 def test_shared_worker_that_cannot_start_is_a_worker_error(worker):
     with pytest.raises(ExpressionWorkerError, match="Could not run"):
         worker.evaluate("JSON.stringify(1)", sandbox_command=["/nonexistent/jail/binary"])

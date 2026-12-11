@@ -148,6 +148,42 @@ steps:
 """
 
 
+def nested_loops(outer_step: str = "") -> str:
+    body = f"""
+class: GalaxyWorkflow
+inputs:
+  i1: int
+  i2: int
+outputs:
+  o1:
+    outputSource: inner/o1
+  o2:
+    outputSource: count/sum
+steps:
+  count:
+    tool_id: expression_add_int
+    in:
+      a: i2
+  inner:
+    in:
+      i1: i1
+      i2: i2
+    when: $(inputs.i1 < inputs.i2 * 3)
+    loop:
+      i1: o1
+    run:
+{indent(ADD_ONE_BODY, " " * 6)}
+"""
+    return mapped_loop(
+        when="$(inputs.i2 < 3)",
+        body=body,
+        loop="i1: o1\ni2: o2",
+        inputs="i2: int",
+        step_in="i1: i1\ni2: i2",
+        step=outer_step,
+    )
+
+
 class BaseLoopTimingTestCase(BaseWorkflowLoopIntegrationTestCase):
     def _jobs(self, history_id: str, tool_id: str) -> list[model.Job]:
         """The jobs of a tool, oldest first."""
@@ -483,44 +519,9 @@ steps:
         # Every round doubles the files: a runs two rounds, b one.
         assert lines == {"ax": 4, "ay": 4, "bx": 2, "by": 2}
 
-    def _nested_loops(self, outer_step: str = "") -> str:
-        body = f"""
-class: GalaxyWorkflow
-inputs:
-  i1: int
-  i2: int
-outputs:
-  o1:
-    outputSource: inner/o1
-  o2:
-    outputSource: count/sum
-steps:
-  count:
-    tool_id: expression_add_int
-    in:
-      a: i2
-  inner:
-    in:
-      i1: i1
-      i2: i2
-    when: $(inputs.i1 < inputs.i2 * 3)
-    loop:
-      i1: o1
-    run:
-{indent(ADD_ONE_BODY, " " * 6)}
-"""
-        return mapped_loop(
-            when="$(inputs.i2 < 3)",
-            body=body,
-            loop="i1: o1\ni2: o2",
-            inputs="i2: int",
-            step_in="i1: i1\ni2: i2",
-            step=outer_step,
-        )
-
     def test_nested_loops(self):
         # Two outer rounds per sample: the inner loop counts to 3, then to 6.
-        summary = self._run(self._nested_loops(), {"i1": int_list(a=1, b=2), "i2": {"value": 1, "type": "raw"}})
+        summary = self._run(nested_loops(), {"i1": int_list(a=1, b=2), "i2": {"value": 1, "type": "raw"}})
         assert self._output_collection_values(summary, "o1") == {"a": 6, "b": 6}
         outer = self._rounds(summary.invocation_id)
         assert self._identifiers(outer) == {"a": 2, "b": 2}
@@ -535,7 +536,7 @@ steps:
 
     def test_nested_loops_all_iterations(self):
         summary = self._run(
-            self._nested_loops("outputMethod: all_iterations"),
+            nested_loops("outputMethod: all_iterations"),
             {"i1": int_list(a=1, b=2), "i2": {"value": 1, "type": "raw"}},
         )
         invocation = self.workflow_populator.get_invocation(summary.invocation_id)
@@ -1022,6 +1023,101 @@ steps:
         content = self.dataset_populator.get_history_dataset_content(summary.history_id, dataset_id=output)
         assert content.split() == ["x"] * 8
 
+    def test_rounds_do_not_wait_for_subworkflows_scheduled_in_part(self):
+        # What the loop reads is there long before the subworkflow of the first round can be scheduled fully.
+        workflow = """
+class: GalaxyWorkflow
+inputs:
+  i: int
+  k: int
+  t: int
+  d: data
+outputs:
+  o1:
+    outputSource: loop/o1
+steps:
+  loop:
+    in:
+      i: i
+      k: k
+      t: t
+      d: d
+    when: $(inputs.i < 3 && inputs.k > 0)
+    loop:
+      i:
+        valueFrom: $(inputs.i + 1)
+      t:
+        valueFrom: $(0)
+      k: o1
+    run:
+      class: GalaxyWorkflow
+      inputs:
+        i: int
+        k: int
+        t: int
+        d: data
+      outputs:
+        o1:
+          outputSource: sub/o1
+      steps:
+        sub:
+          in:
+            t: t
+            d: d
+          run:
+            class: GalaxyWorkflow
+            inputs:
+              t: int
+              d: data
+            outputs:
+              o1:
+                outputSource: parse/integer_param
+            steps:
+              read:
+                tool_id: cat_data_and_sleep
+                state:
+                  sleep_time: 3
+                in:
+                  input1: d
+              parse:
+                tool_id: param_value_from_file
+                state:
+                  param_type: integer
+                in:
+                  input1: read/out_file1
+              side:
+                tool_id: cat_data_and_sleep
+                in:
+                  input1: d
+                  sleep_time: t
+              pick:
+                type: pick_value
+                state:
+                  mode: first_or_skip
+                in:
+                  input_0: side/out_file1
+"""
+        slow = 45
+        summary = self._run(
+            workflow,
+            {
+                "i": {"value": 0, "type": "raw"},
+                "k": {"value": 1, "type": "raw"},
+                "t": {"value": slow, "type": "raw"},
+                "d": {"type": "File", "content": "1", "file_type": "txt"},
+            },
+            wait=False,
+            assert_ok=False,
+        )
+
+        def all_jobs():
+            jobs = self._jobs(summary.history_id, "cat_data_and_sleep")
+            return jobs if len(jobs) == 6 else None
+
+        jobs = wait_on(all_jobs, "jobs of three rounds", timeout=2 * slow)
+        assert (max(job.create_time for job in jobs) - min(job.create_time for job in jobs)).total_seconds() < slow
+        self.workflow_populator.cancel_invocation(summary.invocation_id)
+
     def test_inner_loop_feeds_the_next_step_and_round_before_it_ends(self):
         # Each outer round: an inner loop of two slow rounds, then a step on its output that feeds the next round.
         workflow = """
@@ -1483,9 +1579,10 @@ class TestSchedulingPasses(BaseLoopTimingTestCase):
 
     SAMPLES = 16
 
-    def _run_counting(self) -> list[Counter]:
-        """Run a loop of samples with 1 to 4 rounds, counting what each of its scheduling passes does."""
+    def _run_counting(self, workflow: str, inputs: dict[str, Any]) -> tuple[RunJobsSummary, list[Counter]]:
+        """Run a workflow, counting what each of its scheduling passes does."""
         passes: list[Counter] = []
+        processes = []
         thread = None
         invoke, evaluate = WorkflowInvoker.invoke, js_engine.ExpressionWorker.evaluate
         popen = js_engine.subprocess.Popen
@@ -1506,9 +1603,11 @@ class TestSchedulingPasses(BaseLoopTimingTestCase):
             return evaluate(*args, **kwargs)
 
         def counting_popen(*args, **kwargs):
+            process = popen(*args, **kwargs)
             if thread == get_ident():
                 passes[-1]["processes"] += 1
-            return popen(*args, **kwargs)
+                processes.append(process)
+            return process
 
         def count_statement(conn, cursor, statement, *args):
             if thread == get_ident():
@@ -1524,22 +1623,34 @@ class TestSchedulingPasses(BaseLoopTimingTestCase):
                 patch.object(js_engine.ExpressionWorker, "evaluate", counting_evaluate),
                 patch.object(js_engine.subprocess, "Popen", counting_popen),
             ):
-                values = {f"s{i:02}": 99 - i % 4 for i in range(self.SAMPLES)}
-                summary = self._run(mapped_loop(when="$(inputs.i1 < 100)"), {"i1": int_list(**values)}, wait=True)
+                summary = self._run(workflow, inputs)
         finally:
             event.remove(self._app.model.engine, "after_cursor_execute", count_statement)
+        # One expression process per pass at most, which ends by itself when the pass does.
+        assert max(each["processes"] for each in passes) == 1
+        assert {process.returncode for process in processes} == {0}
+        return summary, passes
+
+    def _run_samples(self) -> list[Counter]:
+        """Run a loop of samples with 1 to 4 rounds."""
+        values = {f"s{i:02}": 99 - i % 4 for i in range(self.SAMPLES)}
+        summary, passes = self._run_counting(mapped_loop(when="$(inputs.i1 < 100)"), {"i1": int_list(**values)})
         assert len(self._jobs(summary.history_id, "expression_add_int")) == sum(1 + i % 4 for i in range(self.SAMPLES))
         return passes
 
-    def test_one_expression_process_per_pass(self):
-        passes = self._run_counting()
+    def test_expressions_of_a_pass_share_a_process(self):
+        passes = self._run_samples()
         assert passes[0]["evaluations"] >= self.SAMPLES
         # One evaluation before each round and one after it.
         assert sum(each["evaluations"] for each in passes) == self.SAMPLES + sum(1 + i % 4 for i in range(self.SAMPLES))
-        assert max(each["processes"] for each in passes) == 1
+
+    def test_nested_loops_share_a_process(self):
+        _, passes = self._run_counting(nested_loops(), {"i1": int_list(a=1, b=2), "i2": {"value": 1, "type": "raw"}})
+        # Both outer and both inner loops.
+        assert passes[0]["evaluations"] >= 4
 
     def test_waiting_samples_are_read_together(self):
-        passes = self._run_counting()
+        passes = self._run_samples()
         for each in passes:
             # Reading again what the other samples wait for, after each job is created, takes more.
-            assert each["reads"] <= 40 + 17 * each["evaluations"] + 24 * each["jobs"], each
+            assert each["reads"] <= 60 + 17 * each["evaluations"] + 24 * each["jobs"], each

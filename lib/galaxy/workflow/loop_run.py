@@ -51,6 +51,7 @@ from galaxy.tools.parameters.workflow_utils import (
     NO_REPLACEMENT,
     NoReplacement,
 )
+from galaxy.util import chunk_iterable
 from galaxy.workflow import modules
 from galaxy.workflow.loop import (
     check_feedback,
@@ -315,8 +316,9 @@ class LoopRun:
 
     def _advance(self, samples: list[LoopSample]) -> None:
         """Schedule what can be scheduled of the samples' rounds, and start their next ones."""
-        # A round that isn't scheduled yet is, before the test that follows it.
-        to_test = [sample for sample in samples if not sample.rounds or sample.rounds[-1].state != RoundState.READY]
+        # A sample's rounds that aren't scheduled yet are, before it is tested: the test may read what they
+        # put out, which for a subworkflow that is scheduled in part is known only in this pass.
+        to_test = [sample for sample in samples if all(each.state != RoundState.READY for each in sample.rounds)]
         tried: set[int] = set()
         while True:
             for sample in to_test:
@@ -329,16 +331,19 @@ class LoopRun:
                 if loop_round.state == RoundState.READY and loop_round.id not in tried
             ]
             # Scheduling them creates jobs.
-            to_test = []
+            by_index: dict[int, LoopSample] = {}
+            waiting: set[int] = set()
             for sample, loop_round in ready:
                 if not self._may_schedule_jobs():
+                    waiting.add(sample.index)
                     break
                 if sample.failed:
                     continue
                 tried.add(loop_round.id)
-                last = loop_round is sample.rounds[-1]
-                if self._advance_sample(sample, self._schedule_round, loop_round) and last:
-                    to_test.append(sample)
+                by_index[sample.index] = sample
+                if not self._advance_sample(sample, self._schedule_round, loop_round):
+                    waiting.add(sample.index)
+            to_test = [sample for index, sample in by_index.items() if index not in waiting]
             if tried:
                 self._read_rounds()
             if not to_test:
@@ -616,9 +621,12 @@ class LoopRun:
 
     def _read_step_outputs(self, rounds: Iterable[WorkflowInvocationLoopRound]) -> None:
         """Read back what the steps of rounds put out, in as many queries for many rounds as for one."""
-        by_round: dict[int, dict[tuple[int, str], Any]] = {loop_round.id: {} for loop_round in rounds}
-        if not by_round:
-            return
+        # A database takes a limited number of values in a query.
+        for batch in chunk_iterable({loop_round.id for loop_round in rounds}):
+            self._read_step_outputs_of(batch)
+
+    def _read_step_outputs_of(self, round_ids: tuple[int, ...]) -> None:
+        by_round: dict[int, dict[tuple[int, str], Any]] = {round_id: {} for round_id in round_ids}
         records = self.sa_session.scalars(
             select(WorkflowInvocationStep)
             .where(
