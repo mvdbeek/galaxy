@@ -1,7 +1,9 @@
+import contextlib
 import json
 import os
 import platform
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -26,6 +28,7 @@ from galaxy_ext.expressions import js_engine
 from galaxy_ext.expressions.js_engine import (
     _bubblewrap_command,
     evaluate_program,
+    ExpressionWorker,
     resolve_isolation_command,
     SandboxedJSEngine,
 )
@@ -479,3 +482,135 @@ def test_escaped_command_substitution_survives_evaluation():
 )
 def test_parseable_templates_are_left_alone(expression):
     validate_expression_template(expression)
+
+
+@pytest.fixture
+def worker():
+    worker = ExpressionWorker()
+    yield worker
+    worker.close()
+
+
+@pytest.fixture
+def worker_starts(monkeypatch):
+    """The commands of the worker processes that were started."""
+    starts = []
+    popen = subprocess.Popen
+
+    def start(argv, *args, **kwargs):
+        starts.append(argv)
+        return popen(argv, *args, **kwargs)
+
+    monkeypatch.setattr(js_engine.subprocess, "Popen", start)
+    return starts
+
+
+def test_shared_worker_evaluates_in_one_process(worker, worker_starts):
+    results = [do_eval("$(inputs.i * 2)", {"i": i}, worker=worker) for i in range(20)]
+    assert results == [i * 2 for i in range(20)]
+    assert do_eval("${return inputs.text + self;}", {"text": "a\n\u00e9"}, context="b", worker=worker) == "a\n\u00e9b"
+    assert len(worker_starts) == 1
+
+
+def test_shared_worker_starts_only_for_javascript(worker, worker_starts):
+    assert do_eval("$(inputs.i)", {"i": 1}, worker=worker) == 1
+    assert worker_starts == []
+
+
+def test_shared_worker_programs_see_nothing_of_each_other(worker, worker_starts):
+    tampering = """
+        globalThis.leaked = 1;
+        Object.prototype.polluted = 1;
+        JSON.stringify = function () { return '"changed"'; };
+        Math.max = function () { return "changed"; };
+    """
+    worker.evaluate(tampering)
+    probe = "JSON.stringify([typeof leaked, typeof ({}).polluted, Math.max(1, 2)])"
+    assert worker.evaluate(probe) == ["undefined", "undefined", 2]
+    assert len(worker_starts) == 1
+
+
+@pytest.mark.parametrize(
+    "forged",
+    [
+        '\n{"result": "forged"}\n',
+        "\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0011" + '{"result":"forged"}',
+        '1}{"result":"forged"',
+    ],
+)
+def test_shared_worker_result_cannot_pass_for_the_next_one(worker, forged):
+    # The program's last value is forwarded as it is, also if it isn't JSON.
+    with contextlib.suppress(ExpressionWorkerError):
+        worker.evaluate(json.dumps(forged))
+    assert worker.evaluate("JSON.stringify('next')") == "next"
+
+
+def test_shared_worker_continues_after_an_error(worker, worker_starts):
+    with pytest.raises(JavascriptException, match="TypeError: wrong"):
+        worker.evaluate("throw new TypeError('wrong')")
+    with pytest.raises(JavascriptException):
+        worker.evaluate("JSON.stringify('x'.repeat(1e9))")
+    assert worker.evaluate("JSON.stringify(42)") == 42
+    assert len(worker_starts) == 1
+
+
+def test_shared_worker_time_limit_is_per_program(worker, worker_starts):
+    busy = "var end = Date.now() + 300; while (Date.now() < end) {} JSON.stringify(1)"
+    # Together they take longer than the limit of each.
+    assert [worker.evaluate(busy, timeout=0.5) for _ in range(4)] == [1] * 4
+    with pytest.raises(JavascriptException):
+        worker.evaluate("while (true) {}", timeout=0.2)
+    assert worker.evaluate("JSON.stringify(42)", timeout=0.5) == 42
+    assert len(worker_starts) == 1
+
+
+def test_shared_worker_that_hangs_is_replaced(worker, worker_starts, short_timeout_grace):
+    worker.evaluate("JSON.stringify(1)")
+    hanging = worker._proc
+    os.kill(hanging.pid, signal.SIGSTOP)
+    with pytest.raises(ExpressionWorkerError, match="timed out"):
+        # Larger than a pipe holds, so that sending it hangs.
+        worker.evaluate(f"JSON.stringify({'1' * 1000000})", timeout=0.1)
+    assert hanging.returncode is not None
+    assert worker.evaluate("JSON.stringify(42)") == 42
+    assert len(worker_starts) == 2
+
+
+def test_shared_worker_that_died_is_replaced(worker, worker_starts):
+    worker.evaluate("JSON.stringify(1)")
+    os.kill(worker._proc.pid, signal.SIGKILL)
+    worker._proc.wait()
+    assert worker.evaluate("JSON.stringify(42)") == 42
+    assert len(worker_starts) == 2
+
+
+def test_shared_worker_that_cannot_start_is_a_worker_error(worker):
+    with pytest.raises(ExpressionWorkerError, match="Could not run"):
+        worker.evaluate("JSON.stringify(1)", sandbox_command=["/nonexistent/jail/binary"])
+    with pytest.raises(ExpressionWorkerError, match="exited with code 3: no jail"):
+        worker.evaluate("JSON.stringify(1)", sandbox_command=["sh", "-c", "echo no jail >&2; exit 3"])
+    assert worker.evaluate("JSON.stringify(42)") == 42
+
+
+def test_shared_worker_size_limits(worker):
+    with pytest.raises(ExpressionWorkerError, match="request exceeds"):
+        worker.evaluate("x" * (MAX_MESSAGE_BYTES + 1))
+    with pytest.raises(JavascriptException, match="result exceeds"):
+        worker.evaluate(f"JSON.stringify('x'.repeat({MAX_MESSAGE_BYTES}))", timeout=1)
+    large = MAX_MESSAGE_BYTES // 4
+    assert len(worker.evaluate(f"JSON.stringify('{'x' * large}')", timeout=5)) == large
+
+
+def test_shared_worker_leaves_no_process_behind(worker):
+    worker.evaluate("JSON.stringify(1)")
+    proc = worker._proc
+    worker.close()
+    # It ended by itself.
+    assert proc.returncode == 0
+    worker.close()
+
+
+@_needs_bwrap
+def test_shared_worker_in_bubblewrap(worker):
+    sandbox = resolve_isolation_command("bubblewrap")
+    assert [worker.evaluate(f"JSON.stringify({i})", sandbox_command=sandbox) for i in range(3)] == [0, 1, 2]

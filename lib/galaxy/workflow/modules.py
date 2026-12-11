@@ -518,7 +518,13 @@ def evaluate_step_expressions(
 
     def evaluate(expression, jobinput, details=None, context=None):
         try:
-            return do_eval(expression, jobinput, context=context, sandbox_command=isolation_command)
+            return do_eval(
+                expression,
+                jobinput,
+                context=context,
+                sandbox_command=isolation_command,
+                worker=progress.expression_worker,
+            )
         except Exception:
             # Exception contains script and traceback, which could be helpful for debugging workflows,
             # but both could conceivably contain secrets.
@@ -583,7 +589,13 @@ def evaluate_loop_value_from(
         progress.module_injector.trans.app.config.expression_evaluation_isolation_command
     )
     try:
-        as_cwl_value = do_eval(expression, step_state, context=context, sandbox_command=isolation_command)
+        as_cwl_value = do_eval(
+            expression,
+            step_state,
+            context=context,
+            sandbox_command=isolation_command,
+            worker=progress.expression_worker,
+        )
     except Exception:
         # As for ``when``: the exception may contain the script and secret values, show neither.
         raise FailWorkflowEvaluation(

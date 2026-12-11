@@ -35,6 +35,7 @@ from galaxy.schema.invocation import (
     InvocationWarningWorkflowOutputNotFound,
     WarningReason,
 )
+from galaxy.tools.expressions import ExpressionWorker
 from galaxy.tools.parameters.basic import raw_to_galaxy
 from galaxy.tools.parameters.workflow_utils import (
     is_runtime_value,
@@ -473,6 +474,8 @@ class WorkflowProgress:
     ) -> None:
         self.outputs: dict[int, Any] = {}
         self.loop_scope = loop_scope
+        # Runs the expressions of a loop, instead of a worker process for each of them.
+        self.expression_worker: ExpressionWorker | None = parent.expression_worker if parent else None
         # The invocation that the monitor scheduled in this pass.
         self.scheduled_invocation_id: int | None = parent.scheduled_invocation_id if parent else workflow_invocation.id
         # Whether only the parent invocation's step can schedule this invocation, and not the monitor.
@@ -1101,7 +1104,18 @@ class WorkflowProgress:
         body_inputs: "list[modules.InputDescription]",
         use_cached_job: bool = False,
     ) -> None:
-        LoopRun(trans, self, invocation_step, collection_info, body_inputs, use_cached_job=use_cached_job).run()
+        loop_run = LoopRun(trans, self, invocation_step, collection_info, body_inputs, use_cached_job=use_cached_job)
+        if self.expression_worker:
+            loop_run.run()
+            return
+        # One worker for this pass and loop, with the loops and subworkflows inside it: their expressions
+        # are all those of one workflow, run for one user.
+        self.expression_worker = ExpressionWorker()
+        try:
+            loop_run.run()
+        finally:
+            self.expression_worker.close()
+            self.expression_worker = None
 
     def loop_round_invoker(
         self,

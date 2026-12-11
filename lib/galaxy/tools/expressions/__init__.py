@@ -1,5 +1,6 @@
 from galaxy_ext.expressions.js_engine import (
     evaluate,
+    ExpressionWorker,
     ExpressionWorkerError,
     register,
     resolve_isolation_command,
@@ -24,6 +25,7 @@ __all__ = (
     "EXPRESSION_SCRIPT_CALL",
     "EXPRESSION_SCRIPT_NAME",
     "ExpressionTemplateError",
+    "ExpressionWorker",
     "ExpressionWorkerError",
     "find_engine",
     "register",
