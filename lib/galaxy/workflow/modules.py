@@ -917,14 +917,27 @@ def subworkflow_output_label(workflow_output: WorkflowOutput) -> str:
     return workflow_output.label or f"{workflow_output.workflow_step.order_index}:{workflow_output.output_name}"
 
 
-def subworkflow_step_outputs(step: WorkflowStep, subworkflow_progress: "WorkflowProgress") -> dict[str, Any]:
-    """Return the outputs of a subworkflow step from the progress of its subworkflow invocation."""
+# In place of the outputs of a step, or of one of its outputs, that don't exist yet.
+STEP_OUTPUT_DELAYED = object()
+
+
+def subworkflow_step_outputs(
+    step: WorkflowStep, subworkflow_progress: "WorkflowProgress", partial: bool = False
+) -> dict[str, Any]:
+    """Return the outputs of a subworkflow step from the progress of its subworkflow invocation.
+
+    With ``partial``, an output that doesn't exist yet is ``STEP_OUTPUT_DELAYED``.
+    """
     assert step.subworkflow
     outputs = {}
     for workflow_output in step.subworkflow.workflow_outputs:
         workflow_output_label = subworkflow_output_label(workflow_output)
         try:
             replacement = subworkflow_progress.get_replacement_workflow_output(workflow_output)
+        except DelayedWorkflowEvaluation:
+            if not partial:
+                raise
+            replacement = STEP_OUTPUT_DELAYED
         except KeyError:
             raise FailWorkflowEvaluation(
                 why=InvocationFailureOutputNotFound(
@@ -1177,9 +1190,20 @@ class SubWorkflowModule(WorkflowModule):
         all_inputs_by_name: dict[str | None, InputDescription] = {
             input_dict["name"]: input_dict for input_dict in subworkflow_inputs
         }
+        if step.loop is not None:
+            # Only the shape of a list of parameter values is needed here. Each sample of the loop
+            # waits for its own value where it is read, instead of for all of them.
+            all_inputs = [
+                cast(InputDescription, {**input_dict, "input_type": "dataset", "multiple": False})
+                if input_dict["input_type"] == "parameter"
+                else input_dict
+                for input_dict in all_inputs
+            ]
         collection_info = self.plan_map_over(progress, step, all_inputs)
         if step.loop is not None:
-            progress.execute_loop(trans, invocation_step, collection_info, use_cached_job=use_cached_job)
+            progress.execute_loop(
+                trans, invocation_step, collection_info, subworkflow_inputs, use_cached_job=use_cached_job
+            )
             return None
 
         if collection_info:
@@ -1246,6 +1270,13 @@ class SubWorkflowModule(WorkflowModule):
         )
         subworkflow_invoker.invoke()
         progress.record_subworkflow_delays(subworkflow_invoker.progress)
+        if subworkflow_invoker.progress.scheduled_by_parent and not subworkflow_invoker.progress.fully_scheduled:
+            # Nothing else schedules the rest of the subworkflow, so come back to this step.
+            raise DelayedWorkflowEvaluation(
+                why=f"subworkflow of step [{step.id}] is being scheduled",
+                inherited=True,
+                step_outputs=subworkflow_step_outputs(step, subworkflow_invoker.progress, partial=True),
+            )
         progress.set_step_outputs(invocation_step, subworkflow_step_outputs(step, subworkflow_invoker.progress))
         return None
 
@@ -1256,7 +1287,8 @@ class SubWorkflowModule(WorkflowModule):
         scheduled; the recorded values keep later passes from evaluating value_from again.
         """
         association = progress.workflow_invocation.get_subworkflow_invocation_association_for_step(step)
-        if association is None:
+        if association is None or progress.loop_scope:
+            # In a loop body, the invocation is that of all rounds, whose values differ.
             return {}
         subworkflow_invocation = association.subworkflow_invocation
         value_from_names = {step_input.name for step_input in step.inputs if step_input.value_from is not None}
@@ -4003,9 +4035,12 @@ class DelayedWorkflowEvaluation(Exception):
         dependencies: Iterable[SchedulingDependency] = (),
         *,
         inherited: bool = False,
+        step_outputs: dict[str, Any] | None = None,
     ):
         self.why = why
         self.dependencies = list(dependencies)
+        # Outputs that the delayed step already created, for the steps after it.
+        self.step_outputs = step_outputs
         # The step is delayed because another step of the invocation is delayed;
         # that step's dependency covers this one.
         self.inherited = inherited

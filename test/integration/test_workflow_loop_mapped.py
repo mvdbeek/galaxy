@@ -1,0 +1,822 @@
+"""Integration tests for mapping over a workflow loop, and for what the rounds of a loop wait for.
+
+Each sample of a mapped-over loop loops on its own: the results are those of a loop per sample. A
+loop waits only to read a value or the shape of a collection, so most tests compare when jobs were
+created with when other jobs ended.
+"""
+
+from collections import Counter
+from datetime import datetime
+from textwrap import indent
+from typing import Any
+from unittest.mock import patch
+
+import yaml
+from sqlalchemy import select
+
+from galaxy import model
+from galaxy_test.base.populators import (
+    RunJobsSummary,
+    wait_on,
+)
+from .test_workflow_loop import (
+    ADD_ONE_BODY,
+    BaseWorkflowLoopIntegrationTestCase,
+)
+
+SLOW = 12
+
+# Adds 1 to the integer in the dataset n, after sleeping for t seconds. The loops over it read o1.
+SLOW_ADD_ONE_BODY = """
+class: GalaxyWorkflow
+inputs:
+  n: data
+  k: int
+  t: int
+outputs:
+  o1:
+    outputSource: add/sum
+steps:
+  slow:
+    tool_id: cat_data_and_sleep
+    in:
+      input1: n
+      sleep_time: t
+  parse:
+    tool_id: param_value_from_file
+    state:
+      param_type: integer
+    in:
+      input1: slow/out_file1
+  add:
+    tool_id: expression_add_int
+    in:
+      a: parse/integer_param
+"""
+
+# Loops over SLOW_ADD_ONE_BODY mapped over the lists n, k and t, with steps after the loop.
+SLOW_LOOP = f"""
+class: GalaxyWorkflow
+inputs:
+  n:
+    type: collection
+    collection_type: list
+  k:
+    type: collection
+    collection_type: list
+  t:
+    type: collection
+    collection_type: list
+outputs:
+  o1:
+    outputSource: loop/o1
+  after:
+    outputSource: after/out_file1
+  reduced:
+    outputSource: reduce/out_file1
+steps:
+  loop:
+    in:
+      n: n
+      k: k
+      t: t
+    when: $(inputs.k < 3)
+    loop:
+      n: o1
+      k: o1
+    run:
+{indent(SLOW_ADD_ONE_BODY, " " * 6)}
+  after:
+    tool_id: cat1
+    in:
+      input1: loop/o1
+  reduce:
+    tool_id: cat_list
+    in:
+      input1: loop/o1
+"""
+
+
+def int_list(**values: int) -> dict[str, Any]:
+    """A list of integer parameter values."""
+    return {
+        "collection_type": "list",
+        "elements": [
+            {"identifier": name, "content": str(value), "ext": "expression.json"} for name, value in values.items()
+        ],
+    }
+
+
+def mapped_loop(
+    when: str = "$(inputs.i1 < 5)",
+    body: str = ADD_ONE_BODY,
+    loop: str = "i1: o1",
+    step: str = "",
+    inputs: str = "",
+    tail: str = "",
+    outputs: str = "",
+    step_in: str = "i1: i1",
+) -> str:
+    return f"""
+class: GalaxyWorkflow
+inputs:
+  i1:
+    type: collection
+    collection_type: list
+{indent(inputs, "  ")}
+outputs:
+  o1:
+    outputSource: loop/o1
+{indent(outputs, "  ")}
+steps:
+  loop:
+    in:
+{indent(step_in, " " * 6)}
+    when: {when!r}
+    loop:
+{indent(loop, " " * 6)}
+{indent(step, " " * 4)}
+    run:
+{indent(body, " " * 6)}
+{indent(tail, "  ")}
+"""
+
+
+class BaseLoopTimingTestCase(BaseWorkflowLoopIntegrationTestCase):
+    def _jobs(self, history_id: str, tool_id: str) -> list[model.Job]:
+        """The jobs of a tool, oldest first."""
+        session = self._app.model.context
+        session.expire_all()
+        jobs = session.scalars(
+            select(model.Job)
+            .where(
+                model.Job.history_id == self._app.security.decode_id(history_id),
+                model.Job.tool_id == tool_id,
+            )
+            .order_by(model.Job.id)
+        ).all()
+        return list(jobs)
+
+    def _ended(self, job: model.Job) -> datetime:
+        return next(history.create_time for history in job.state_history if history.state in ("ok", "error"))
+
+    def _identifiers(self, rounds: list[dict[str, Any]]) -> dict[str, int]:
+        """How many rounds each sample ran."""
+        return dict(Counter(":".join(loop_round["element_identifiers"] or []) for loop_round in rounds))
+
+
+class TestMappedWorkflowLoop(BaseLoopTimingTestCase):
+    def test_samples_stop_at_different_rounds(self):
+        summary = self._run(mapped_loop(), {"i1": int_list(a=1, b=3, c=9)})
+        # c is at least 5 before its first round, so its loop is skipped.
+        assert self._output_collection_values(summary, "o1") == {"a": 5, "b": 5, "c": None}
+        rounds = self._rounds(summary.invocation_id)
+        assert self._identifiers(rounds) == {"a": 4, "b": 2, "c": 1}
+        assert [loop_round["loop_outcome"] for loop_round in rounds] == [
+            *["continue", "continue", "continue", "stop"],
+            *["continue", "stop"],
+            "skipped",
+        ]
+        # However many samples and rounds, the loop has one invocation.
+        invocations = self._get(
+            "invocations", {"history_id": summary.history_id, "include_nested_invocations": True}
+        ).json()
+        assert len(invocations) == 2
+        for invocation in invocations:
+            wait_on(
+                lambda id=invocation["id"]: (
+                    True if self.workflow_populator.get_invocation(id)["state"] == "completed" else None
+                ),
+                "completed invocation",
+                timeout=30,
+            )
+
+    def test_no_samples(self):
+        summary = self._run(mapped_loop(), {"i1": {"collection_type": "list", "elements": []}})
+        assert self._output_collection_values(summary, "o1") == {}
+
+    def test_shared_input(self):
+        body = """
+class: GalaxyWorkflow
+inputs:
+  i1: int
+  i2: int
+outputs:
+  o1:
+    outputSource: add/sum
+steps:
+  add:
+    tool_id: expression_add_int
+    in:
+      a: i1
+      b: i2
+"""
+        workflow = mapped_loop(body=body, inputs="i2: int", step_in="i1: i1\ni2: i2")
+        summary = self._run(workflow, {"i1": int_list(a=1, b=2), "i2": {"value": 3, "type": "raw"}})
+        assert self._output_collection_values(summary, "o1") == {"a": 7, "b": 5}
+
+    def test_step_value_from_differs_between_samples(self):
+        workflow = mapped_loop(
+            when="$(inputs.i1 < 32)", step_in="i1:\n  source: i1\n  valueFrom: $(inputs.i1 * 10)"
+        )
+        summary = self._run(workflow, {"i1": int_list(a=1, b=3)})
+        assert self._output_collection_values(summary, "o1") == {"a": 32, "b": 32}
+        assert self._identifiers(self._rounds(summary.invocation_id)) == {"a": 22, "b": 2}
+
+    def test_loop_value_from_differs_between_samples(self):
+        workflow = mapped_loop(
+            when="$(inputs.i1 < 20)", loop="i1:\n  outputSource: o1\n  valueFrom: $(inputs.i1 * 2 + 1)"
+        )
+        # The value for the next round is not the output, so the output is of the last round that ran.
+        summary = self._run(workflow, {"i1": int_list(a=1, b=8)})
+        # a: rounds with 1, 3, 7, 15 -> 16. b: 8, 17 -> 18.
+        assert self._output_collection_values(summary, "o1") == {"a": 16, "b": 18}
+
+    def test_all_iterations(self):
+        workflow = mapped_loop(step="outputMethod: all_iterations")
+        summary = self._run(workflow, {"i1": int_list(a=1, b=3, c=9)})
+        invocation = self.workflow_populator.get_invocation(summary.invocation_id)
+        hdca = self.dataset_populator.get_history_collection_details(
+            summary.history_id, content_id=invocation["output_collections"]["o1"]["id"]
+        )
+        assert hdca["collection_type"] == "list:list"
+        values = {
+            element["element_identifier"]: {
+                inner["element_identifier"]: yaml.safe_load(
+                    self.dataset_populator.get_history_dataset_content(
+                        summary.history_id, dataset_id=inner["object"]["id"]
+                    )
+                )
+                for inner in element["object"]["elements"]
+            }
+            for element in hdca["elements"]
+        }
+        assert values == {"a": {"0": 2, "1": 3, "2": 4, "3": 5}, "b": {"0": 4, "1": 5}, "c": {}}
+
+    def test_tools_see_the_sample_in_every_round(self):
+        # As when a tool is mapped over: the dataset of round 1 is an output of round 0, and no element itself.
+        body = """
+class: GalaxyWorkflow
+inputs:
+  d: data
+  i1: int
+outputs:
+  o1:
+    outputSource: add/sum
+  od:
+    outputSource: name/output1
+steps:
+  add:
+    tool_id: expression_add_int
+    in:
+      a: i1
+  name:
+    tool_id: identifier_single
+    in:
+      input1: d
+"""
+        workflow = mapped_loop(
+            when="$(inputs.i1 < 4)",
+            body=body,
+            loop="i1: o1\nd: od",
+            inputs="d:\n  type: collection\n  collection_type: list",
+            step_in="i1: i1\nd: d",
+            outputs="od:\n  outputSource: loop/od",
+        )
+        files = [{"identifier": identifier, "content": "x\n"} for identifier in ("a", "b")]
+        summary = self._run(
+            workflow, {"i1": int_list(a=1, b=2), "d": {"collection_type": "list", "elements": files}}
+        )
+        assert len(self._jobs(summary.history_id, "identifier_single")) == 5
+        for job in self._jobs(summary.history_id, "identifier_single"):
+            content = self.dataset_populator.get_history_dataset_content(
+                summary.history_id, dataset_id=self._app.security.encode_id(job.output_datasets[0].dataset.id)
+            )
+            assert content.startswith(("identifier a\n", "identifier b\n")), content
+
+    def test_samples_that_are_lists(self):
+        body = """
+class: GalaxyWorkflow
+inputs:
+  c:
+    type: collection
+    collection_type: list
+  i1: int
+outputs:
+  o1:
+    outputSource: add/sum
+  oc:
+    outputSource: cat/out_file1
+steps:
+  add:
+    tool_id: expression_add_int
+    in:
+      a: i1
+  cat:
+    tool_id: cat
+    in:
+      input1: c
+      queries_0|input2: c
+"""
+        workflow = mapped_loop(
+            when="$(inputs.i1 < 4)",
+            body=body,
+            loop="i1: o1\nc: oc",
+            inputs='c:\n  type: collection\n  collection_type: "list:list"',
+            step_in="i1: i1\nc: c",
+            outputs="oc:\n  outputSource: loop/oc",
+        )
+        history_id = self.dataset_populator.new_history()
+
+        def dataset(content: str) -> str:
+            return self.dataset_populator.new_dataset(history_id, content=content, file_type="txt", wait=True)["id"]
+
+        response = self._post(
+            "dataset_collections",
+            data={
+                "collection_type": "list:list",
+                "history_id": history_id,
+                "instance_type": "history",
+                "name": "nested",
+                "element_identifiers": [
+                    {
+                        "name": sample,
+                        "src": "new_collection",
+                        "collection_type": "list",
+                        "element_identifiers": [
+                            {"name": each, "src": "hda", "id": dataset(f"{sample}{each}")} for each in ("x", "y")
+                        ],
+                    }
+                    for sample in ("a", "b")
+                ],
+            },
+            json=True,
+        )
+        self._assert_status_code_is(response, 200)
+        nested = {"type": "raw", "value": {"src": "hdca", "id": response.json()["id"]}}
+        summary = self.workflow_populator.run_workflow(
+            workflow,
+            test_data={"i1": int_list(a=2, b=3), "c": nested},
+            history_id=history_id,
+            client_convert=False,
+        )
+        assert self._output_collection_values(summary, "o1") == {"a": 4, "b": 4}
+        invocation = self.workflow_populator.get_invocation(summary.invocation_id)
+        hdca = self.dataset_populator.get_history_collection_details(
+            summary.history_id, content_id=invocation["output_collections"]["oc"]["id"]
+        )
+        assert hdca["collection_type"] == "list:list"
+        lines = {
+            f"{element['element_identifier']}{inner['element_identifier']}": len(
+                self.dataset_populator.get_history_dataset_content(
+                    summary.history_id, dataset_id=inner["object"]["id"]
+                ).split()
+            )
+            for element in hdca["elements"]
+            for inner in element["object"]["elements"]
+        }
+        # Every round doubles the files: a runs two rounds, b one.
+        assert lines == {"ax": 4, "ay": 4, "bx": 2, "by": 2}
+
+    def _nested_loops(self, outer_step: str = "") -> str:
+        body = f"""
+class: GalaxyWorkflow
+inputs:
+  i1: int
+  i2: int
+outputs:
+  o1:
+    outputSource: inner/o1
+  o2:
+    outputSource: count/sum
+steps:
+  count:
+    tool_id: expression_add_int
+    in:
+      a: i2
+  inner:
+    in:
+      i1: i1
+      i2: i2
+    when: $(inputs.i1 < inputs.i2 * 3)
+    loop:
+      i1: o1
+    run:
+{indent(ADD_ONE_BODY, " " * 6)}
+"""
+        return mapped_loop(
+            when="$(inputs.i2 < 3)",
+            body=body,
+            loop="i1: o1\ni2: o2",
+            inputs="i2: int",
+            step_in="i1: i1\ni2: i2",
+            step=outer_step,
+        )
+
+    def test_nested_loops(self):
+        # Two outer rounds per sample: the inner loop counts to 3, then to 6.
+        summary = self._run(self._nested_loops(), {"i1": int_list(a=1, b=2), "i2": {"value": 1, "type": "raw"}})
+        assert self._output_collection_values(summary, "o1") == {"a": 6, "b": 6}
+        outer = self._rounds(summary.invocation_id)
+        assert self._identifiers(outer) == {"a": 2, "b": 2}
+        body_id = self._loop_step(summary.invocation_id)["subworkflow_invocation_id"]
+        inner = Counter(loop_round["parent_round_id"] for loop_round in self._rounds(body_id, "inner"))
+        assert [inner[loop_round["id"]] for loop_round in outer] == [2, 3, 1, 3]
+        # One invocation of each workflow.
+        invocations = self._get(
+            "invocations", {"history_id": summary.history_id, "include_nested_invocations": True}
+        ).json()
+        assert len(invocations) == 3
+
+    def test_nested_loops_all_iterations(self):
+        summary = self._run(
+            self._nested_loops("outputMethod: all_iterations"),
+            {"i1": int_list(a=1, b=2), "i2": {"value": 1, "type": "raw"}},
+        )
+        invocation = self.workflow_populator.get_invocation(summary.invocation_id)
+        hdca = self.dataset_populator.get_history_collection_details(
+            summary.history_id, content_id=invocation["output_collections"]["o1"]["id"]
+        )
+        values = [
+            [
+                int(
+                    self.dataset_populator.get_history_dataset_content(
+                        summary.history_id, dataset_id=inner["object"]["id"]
+                    )
+                )
+                for inner in element["object"]["elements"]
+            ]
+            for element in hdca["elements"]
+        ]
+        assert values == [[3, 6], [3, 6]]
+
+    def test_loop_in_a_mapped_subworkflow(self):
+        workflow = f"""
+class: GalaxyWorkflow
+inputs:
+  i1:
+    type: collection
+    collection_type: list
+outputs:
+  o1:
+    outputSource: sub/o1
+steps:
+  sub:
+    in:
+      i1: i1
+    run:
+      class: GalaxyWorkflow
+      inputs:
+        i1: int
+      outputs:
+        o1:
+          outputSource: after/sum
+      steps:
+        loop:
+          in:
+            i1: i1
+          when: $(inputs.i1 < 5)
+          loop:
+            i1: o1
+          run:
+{indent(ADD_ONE_BODY, " " * 12)}
+        after:
+          tool_id: expression_add_int
+          state:
+            b: 100
+          in:
+            a: loop/o1
+"""
+        summary = self._run(workflow, {"i1": int_list(a=1, b=3)})
+        assert self._output_collection_values(summary, "o1") == {"a": 105, "b": 105}
+
+    def test_loop_with_shared_inputs_in_a_mapped_subworkflow(self):
+        # The loop itself takes no collection, but runs once per element, as any step of a mapped-over subworkflow.
+        workflow = f"""
+class: GalaxyWorkflow
+inputs:
+  files:
+    type: collection
+    collection_type: list
+  i1: int
+outputs:
+  o1:
+    outputSource: sub/o1
+steps:
+  sub:
+    in:
+      f: files
+      i1: i1
+    run:
+      class: GalaxyWorkflow
+      inputs:
+        f: data
+        i1: int
+      outputs:
+        o1:
+          outputSource: loop/o1
+      steps:
+        loop:
+          in:
+            i1: i1
+          when: $(inputs.i1 < 5)
+          loop:
+            i1: o1
+          run:
+{indent(ADD_ONE_BODY, " " * 12)}
+"""
+        files = [{"identifier": identifier, "content": "x\n"} for identifier in ("a", "b")]
+        summary = self._run(
+            workflow, {"files": {"collection_type": "list", "elements": files}, "i1": {"value": 1, "type": "raw"}}
+        )
+        assert self._output_collection_values(summary, "o1") == {"a": 5, "b": 5}
+
+    def test_subworkflow_in_the_body(self):
+        body = f"""
+class: GalaxyWorkflow
+inputs:
+  i1: int
+outputs:
+  o1:
+    outputSource: sub/o1
+steps:
+  sub:
+    in:
+      i1:
+        source: i1
+        valueFrom: $(inputs.i1 + 1)
+    run:
+{indent(ADD_ONE_BODY, " " * 6)}
+"""
+        # Every round adds 2. The subworkflow's valueFrom is evaluated for each sample and round.
+        summary = self._run(mapped_loop(body=body), {"i1": int_list(a=1, b=2)})
+        assert self._output_collection_values(summary, "o1") == {"a": 5, "b": 6}
+
+    def test_outputs_that_are_parameters_are_refused(self):
+        body = """
+class: GalaxyWorkflow
+inputs:
+  i1: int
+  n: int
+outputs:
+  o1:
+    outputSource: n
+steps:
+  add:
+    tool_id: expression_add_int
+    in:
+      a: i1
+"""
+        workflow = mapped_loop(
+            when="$(inputs.n < 3)",
+            body=body,
+            loop="n:\n  valueFrom: $(inputs.n + 1)",
+            inputs="n: int",
+            step_in="i1: i1\nn: n",
+        )
+        invocation = self._run_failing(workflow, {"i1": int_list(a=1), "n": {"value": 1, "type": "raw"}})
+        assert invocation["messages"][0]["reason"] == "loop_failed"
+        assert "has no dataset or collection for it" in invocation["messages"][0]["details"]
+
+
+class TestFailingSamples(BaseLoopTimingTestCase):
+    # Fails on an input that is 3.
+    BODY = """
+class: GalaxyWorkflow
+inputs:
+  i1: int
+outputs:
+  o1:
+    outputSource: parse/integer_param
+steps:
+  add:
+    tool_id: expression_add_int
+    in:
+      a: i1
+  parse:
+    tool_id: param_value_from_file
+    state:
+      param_type: integer
+    in:
+      input1: add/sum
+"""
+    AFTER = "after:\n  tool_id: cat1\n  in:\n    input1: loop/o1"
+
+    def _run_with_a_failing_sample(self, when: str, values: dict[str, int]) -> RunJobsSummary:
+        workflow = mapped_loop(when=when, tail=self.AFTER, outputs="after:\n  outputSource: after/out_file1")
+        summary = self._run(workflow, {"i1": int_list(**values)}, assert_ok=False, wait=False)
+        self.workflow_populator.wait_for_invocation(None, summary.invocation_id, assert_ok=False)
+        return summary
+
+    def test_the_other_samples_go_on(self):
+        # The test of sample b fails before its third round.
+        when = '${ if (inputs.i1 == 13) { throw new Error("failed"); } return inputs.i1 % 10 < 5; }'
+        summary = self._run_with_a_failing_sample(when, {"a": 1, "b": 11, "c": 3})
+
+        def after_jobs():
+            states = [job.state for job in self._jobs(summary.history_id, "cat1")]
+            return states if len(states) == 3 and {"new", "queued", "running"}.isdisjoint(states) else None
+
+        # Steps after the loop run for the samples that didn't fail.
+        assert wait_on(after_jobs, "jobs after the loop", timeout=30) == ["ok", "paused", "ok"]
+        rounds = self._rounds(summary.invocation_id)
+        outcomes = [loop_round["loop_outcome"] for loop_round in rounds if loop_round["element_identifiers"] == ["b"]]
+        assert outcomes == ["continue", "failed"]
+        invocation = self.workflow_populator.get_invocation(summary.invocation_id)
+        assert invocation["state"] in ("scheduled", "completed"), invocation
+        assert [message["reason"] for message in invocation["messages"]] == ["expression_evaluation_failed"]
+
+    def test_round_limit_of_one_sample(self):
+        with patch.object(self._app.config, "workflow_loop_max_iterations", 3):
+            summary = self._run_with_a_failing_sample("$(inputs.i1 < 5)", {"a": 1, "b": 3})
+        states = {
+            element["element_identifier"]: element["object"]["state"]
+            for element in self.dataset_populator.get_history_collection_details(
+                summary.history_id,
+                content_id=self.workflow_populator.get_invocation(summary.invocation_id)["output_collections"]["o1"][
+                    "id"
+                ],
+                assert_ok=False,
+                wait=False,
+            )["elements"]
+        }
+        assert states == {"a": "error", "b": "ok"}
+
+    def test_all_samples_failing_fails_the_workflow(self):
+        workflow = mapped_loop(when='${ throw new Error("failed"); }')
+        invocation = self._run_failing(workflow, {"i1": int_list(a=1, b=2)})
+        assert "expression_evaluation_failed" in [message["reason"] for message in invocation["messages"]]
+
+
+class TestWhatLoopsWaitFor(BaseLoopTimingTestCase):
+    def test_samples_do_not_wait_for_each_other(self):
+        summary = self._run(
+            SLOW_LOOP, {"n": int_list(a=1, b=1), "k": int_list(a=1, b=1), "t": int_list(a=0, b=SLOW)}
+        )
+        assert self._output_collection_values(summary, "o1") == {"a": 3, "b": 3}
+        assert self._output_collection_values(summary, "after") == {"a": 3, "b": 3}
+        slow_jobs = self._jobs(summary.history_id, "cat_data_and_sleep")
+        assert len(slow_jobs) == 4
+        # Each sample runs two rounds. All of a is over before the first round of b is.
+        first_of_b, last = slow_jobs[1], slow_jobs[-1]
+        after_a, after_b = self._jobs(summary.history_id, "cat1")
+        (reduce,) = self._jobs(summary.history_id, "cat_list")
+        assert self._ended(after_a) < self._ended(first_of_b)
+        # What comes after the loop is queued before b runs its second round, also where it takes all samples.
+        assert after_b.create_time < last.create_time
+        assert reduce.create_time < last.create_time
+        assert self._ended(reduce) > self._ended(last)
+
+    def test_a_sample_skipped_after_the_next_step_is_queued(self):
+        # b's test waits for a slow job, and is then false.
+        workflow = mapped_loop(
+            when="$(inputs.go)",
+            inputs="t:\n  type: collection\n  collection_type: list\nflags:\n  type: collection\n  collection_type: list",
+            step_in="i1: i1\ngo: parse/boolean_param",
+            loop="i1: o1\ngo: go_on",
+            body="""
+class: GalaxyWorkflow
+inputs:
+  i1: int
+  go: boolean
+outputs:
+  o1:
+    outputSource: add/sum
+  go_on:
+    outputSource: add/below_limit
+steps:
+  add:
+    tool_id: expression_add_int
+    state:
+      limit: 3
+    in:
+      a: i1
+""",
+            outputs="after:\n  outputSource: after/out_file1",
+            tail=f"""
+slow:
+  tool_id: cat_data_and_sleep
+  in:
+    input1: flags
+    sleep_time: t
+parse:
+  tool_id: param_value_from_file
+  state:
+    param_type: boolean
+  in:
+    input1: slow/out_file1
+after:
+  tool_id: cat1
+  in:
+    input1: loop/o1
+""",
+        )
+        flags = [{"identifier": name, "content": value} for name, value in (("a", "true"), ("b", "false"))]
+        summary = self._run(
+            workflow,
+            {
+                "i1": int_list(a=1, b=1),
+                "t": int_list(a=0, b=SLOW),
+                "flags": {"collection_type": "list", "elements": flags},
+            },
+        )
+        assert self._output_collection_values(summary, "o1") == {"a": 3, "b": None}
+        assert self._output_collection_values(summary, "after") == {"a": 3, "b": None}
+        slow_b = self._jobs(summary.history_id, "cat_data_and_sleep")[1]
+        assert all(job.create_time < self._ended(slow_b) for job in self._jobs(summary.history_id, "cat1"))
+
+    def test_rounds_do_not_wait_for_jobs_the_loop_does_not_read(self):
+        workflow = f"""
+class: GalaxyWorkflow
+inputs:
+  i1: int
+  d: data
+outputs:
+  o1:
+    outputSource: loop/o1
+  od:
+    outputSource: loop/od
+  after:
+    outputSource: after/out_file1
+steps:
+  loop:
+    in:
+      i1: i1
+      d: d
+    when: $(inputs.i1 < 4)
+    loop:
+      i1: o1
+      d: od
+    run:
+      class: GalaxyWorkflow
+      inputs:
+        i1: int
+        d: data
+      outputs:
+        o1:
+          outputSource: add/sum
+        od:
+          outputSource: slow/out_file1
+      steps:
+        add:
+          tool_id: expression_add_int
+          in:
+            a: i1
+        slow:
+          tool_id: cat_data_and_sleep
+          state:
+            sleep_time: 8
+          in:
+            input1: d
+            queries_0|input2: d
+  after:
+    tool_id: cat1
+    in:
+      input1: loop/od
+"""
+        summary = self._run(
+            workflow,
+            {"i1": {"value": 1, "type": "raw"}, "d": {"type": "File", "content": "x\n", "file_type": "txt"}},
+        )
+        assert self._output_value(summary, "o1") == 4
+        slow_jobs = self._jobs(summary.history_id, "cat_data_and_sleep")
+        assert len(slow_jobs) == 3
+        # All rounds, and the step after the loop, are queued while the job of the first round runs.
+        first_ended = self._ended(slow_jobs[0])
+        (after,) = self._jobs(summary.history_id, "cat1")
+        assert all(job.create_time < first_ended for job in [*slow_jobs, after])
+        output = self.workflow_populator.get_invocation(summary.invocation_id)["outputs"]["after"]["id"]
+        content = self.dataset_populator.get_history_dataset_content(summary.history_id, dataset_id=output)
+        assert content.split() == ["x"] * 8
+
+    def test_cancel(self):
+        history_id = self.dataset_populator.new_history()
+        summary = self.workflow_populator.run_workflow(
+            SLOW_LOOP,
+            test_data={"n": int_list(a=1, b=1), "k": int_list(a=1, b=1), "t": int_list(a=0, b=60)},
+            history_id=history_id,
+            client_convert=False,
+            assert_ok=False,
+            wait=False,
+        )
+        # Sample a has ended, sample b has not, and the steps after the loop are queued.
+        wait_on(lambda: self._jobs(history_id, "cat_list") or None, "step after the loop", timeout=60)
+        wait_on(lambda: len(self._jobs(history_id, "cat_data_and_sleep")) >= 3 or None, "second round", timeout=60)
+        self.workflow_populator.cancel_invocation(summary.invocation_id)
+        self.workflow_populator.wait_for_invocation(None, summary.invocation_id, assert_ok=False)
+
+        def all_settled():
+            states = {
+                job.state
+                for tool_id in ("cat_data_and_sleep", "cat1", "cat_list", "param_value_from_file")
+                for job in self._jobs(history_id, tool_id)
+            }
+            return states if states <= {"ok", "deleted"} else None
+
+        assert "deleted" in wait_on(all_settled, "cancelled jobs", timeout=60)
+        body_id = self._loop_step(summary.invocation_id)["subworkflow_invocation_id"]
+        assert self.workflow_populator.get_invocation(body_id)["state"] == "cancelled"
+        session = self._app.model.context
+        session.expire_all()
+        history = session.get(model.History, self._app.security.decode_id(history_id))
+        assert not [hda for hda in history.datasets if hda.is_unfilled_loop_output]

@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import zipfile
+from collections import Counter
 from textwrap import indent
 from typing import Any
 from unittest.mock import patch
@@ -403,6 +404,21 @@ class BaseWorkflowLoopIntegrationTestCase(integration_util.IntegrationTestCase):
             if item["history_content_type"] == "dataset_collection" and item["name"].endswith("(all iterations)")
         ]
 
+    def _rounds(self, invocation_id: str, label: str = "loop") -> list[dict[str, Any]]:
+        """The rounds of a loop step of an invocation, with their steps."""
+        step = self._loop_step(invocation_id, label)
+        response = self._get(f"invocations/{step['subworkflow_invocation_id']}/loop_rounds")
+        self._assert_status_code_is(response, 200)
+        return response.json()
+
+    def _round_output(self, loop_round: dict[str, Any], step_label: str, output: str) -> str:
+        step = next(step for step in loop_round["steps"] if step["workflow_step_label"] == step_label)
+        return step["outputs"][output]["id"]
+
+    def _loop_step(self, invocation_id: str, label: str = "loop") -> dict[str, Any]:
+        invocation = self.workflow_populator.get_invocation(invocation_id, step_details=True)
+        return next(step for step in invocation["steps"] if step["workflow_step_label"] == label)
+
     def _iterations(self, invocation_id: str, label: str = "loop") -> list[dict[str, Any]]:
         invocation = self.workflow_populator.get_invocation(invocation_id, step_details=True)
         step = next(step for step in invocation["steps"] if step["workflow_step_label"] == label)
@@ -455,8 +471,13 @@ steps:
         iterations = self._iterations(summary.invocation_id)
         assert [iteration["iteration"] for iteration in iterations] == list(range(9))
         assert self._outcomes(summary.invocation_id) == ["continue"] * 8 + ["stop"]
-        # Every iteration is its own subworkflow invocation, the step points at the last one.
-        assert len({iteration["subworkflow_invocation_id"] for iteration in iterations}) == 9
+        # However many iterations, they belong to one subworkflow invocation.
+        (body_id,) = {iteration["subworkflow_invocation_id"] for iteration in iterations}
+        assert self._loop_step(summary.invocation_id)["subworkflow_invocation_id"] == body_id
+        assert len(self._get("invocations", {"history_id": summary.history_id, "include_nested_invocations": True}).json()) == 2
+        # It shows each step once, and its rounds have their own steps.
+        assert len(self.workflow_populator.get_invocation(body_id)["steps"]) == 2
+        assert [len(loop_round["steps"]) for loop_round in self._rounds(summary.invocation_id)] == [2] * 9
         step_jobs = self.dataset_populator.history_jobs_for_tool(summary.history_id, "expression_add_int")
         assert len(step_jobs) == 9
 
@@ -829,10 +850,9 @@ steps:
         assert self._output_value(summary, "o1") == 4
         outer_iterations = self._iterations(summary.invocation_id, "loop1")
         assert [iteration["loop_outcome"] for iteration in outer_iterations] == ["continue", "continue", "stop"]
-        inner_iteration_counts = [
-            len(self._iterations(iteration["subworkflow_invocation_id"], "loop2")) for iteration in outer_iterations
-        ]
-        assert inner_iteration_counts == [1, 2, 3]
+        inner_rounds = self._rounds(outer_iterations[0]["subworkflow_invocation_id"], "loop2")
+        inner_round_counts = Counter(loop_round["parent_round_id"] for loop_round in inner_rounds)
+        assert list(inner_round_counts.values()) == [1, 2, 3]
 
     def test_loop_with_all_output_method(self):
         workflow = single_loop_workflow("$(inputs.i1 < 10)", output_method="all_iterations")
@@ -1184,15 +1204,11 @@ steps:
         summary = self._run(
             workflow, {"i1": {"value": 1, "type": "raw"}, "d": {"value": "simple_line.txt", "type": "File"}}
         )
-        iterations = [
-            self.workflow_populator.get_invocation(iteration["subworkflow_invocation_id"])
-            for iteration in self._iterations(summary.invocation_id)
-        ]
+        iterations = self._rounds(summary.invocation_id)
         assert len(iterations) == 4
         # Each iteration's d is the dataset of the branch that ran in the iteration before it.
-        for previous, iteration, branch in zip(iterations, iterations[1:], ["oa", "oa", "ob"]):
-            dataset_input = next(item for item in iteration["inputs"].values() if item["label"] == "d")
-            assert dataset_input["id"] == previous["outputs"][branch]["id"]
+        for previous, iteration, branch in zip(iterations, iterations[1:], ["small", "small", "big"]):
+            assert self._round_output(iteration, "d", "output") == self._round_output(previous, branch, "out_file1")
 
     def test_validate_loop_fail_list_output_source(self):
         for rule, message in (
@@ -1222,11 +1238,8 @@ steps:
         )
         assert invocation["messages"][0]["reason"] == "expression_evaluation_failed"
         assert self._outcomes(invocation["id"]) == ["failed"]
-        # The first iteration never ran; it must not be left waiting to be scheduled.
+        # The first iteration never ran; its invocation must not be left waiting to be scheduled.
         assert self._iteration_states(invocation["id"]) == ["failed"]
-        first_iteration_id = self._iterations(invocation["id"])[0]["subworkflow_invocation_id"]
-        messages = self.workflow_populator.get_invocation(first_iteration_id)["messages"]
-        assert messages[0]["details"] == "The loop ended before this iteration started."
 
     def test_loop_fail_loop_when_exception_third_iteration(self):
         when = '${ if (inputs.i1 >= 3) { throw new Error("failed"); } return true; }'
@@ -1251,81 +1264,6 @@ steps:
         workflow = single_loop_workflow("$(inputs.i1 < 10)").replace("    when: '$(inputs.i1 < 10)'\n", "")
         assert "when:" not in workflow
         self._assert_refused(workflow, "needs a 'when' expression")
-
-    def test_validate_loop_fail_scatter(self):
-        workflow = f"""
-class: GalaxyWorkflow
-inputs:
-  i1:
-    type: collection
-    collection_type: list
-steps:
-  loop:
-    in:
-      i1: i1
-    when: $(inputs.i1 < 10)
-    loop:
-      i1: o1
-    run:
-{indent(ADD_ONE_BODY, " " * 6)}
-"""
-        self._assert_refused(workflow, "mapping over a loop step is not supported")
-
-    def test_validate_loop_fail_scatter_enclosing_subworkflow(self):
-        workflow = f"""
-class: GalaxyWorkflow
-inputs:
-  i1:
-    type: collection
-    collection_type: list
-steps:
-  outer:
-    in:
-      i1: i1
-    run:
-      class: GalaxyWorkflow
-      inputs:
-        i1: int
-      steps:
-        loop:
-          in:
-            i1: i1
-          when: $(inputs.i1 < 10)
-          loop:
-            i1: o1
-          run:
-{indent(ADD_ONE_BODY, " " * 12)}
-"""
-        self._assert_refused(workflow, "mapping over a subworkflow that contains a loop is not supported")
-
-    def test_loop_mapped_over_at_run_time_fails(self):
-        # A collection made by a mapped-over step is only known when the workflow runs.
-        workflow = f"""
-class: GalaxyWorkflow
-inputs:
-  numbers:
-    type: collection
-    collection_type: list
-steps:
-  plus_one:
-    tool_id: expression_add_int
-    in:
-      a: numbers
-  loop:
-    in:
-      i1: plus_one/sum
-    when: $(inputs.i1 < 10)
-    loop:
-      i1: o1
-    run:
-{indent(ADD_ONE_BODY, " " * 6)}
-"""
-        elements = [{"identifier": "e1", "content": "1", "ext": "expression.json"}]
-        invocation = self._run_failing(workflow, {"numbers": {"collection_type": "list", "elements": elements}})
-        assert invocation["messages"][0]["reason"] == "loop_failed"
-        assert invocation["messages"][0]["details"] == "Mapping over a loop step is not supported."
-        assert self._outcomes(invocation["id"]) == ["failed"]
-        assert self._iteration_states(invocation["id"]) == ["failed"]
 
     def test_validate_loop_fail_on_tool_step(self):
         # gxformat2 keeps a loop on any step, as CWL allows; Galaxy refuses it on a tool step.
@@ -1447,6 +1385,7 @@ steps:
         assert self._outcomes(invocation["id"]) == ["continue", "continue", "limit"]
 
     def test_loop_failed_body_job(self):
+        # What the loop doesn't read doesn't stop it, as in a workflow without a loop.
         body = """
 class: GalaxyWorkflow
 inputs:
@@ -1465,10 +1404,55 @@ steps:
       thebool: true
       failbool: true
 """
-        invocation = self._run_failing(
-            single_loop_workflow("$(inputs.i1 < 10)", body=body), {"i1": {"value": 1, "type": "raw"}}
+        summary = self._run(
+            single_loop_workflow("$(inputs.i1 < 4)", body=body), {"i1": {"value": 1, "type": "raw"}}, assert_ok=False
         )
-        assert invocation["messages"][0]["reason"] == "job_failed"
+        self.workflow_populator.wait_for_invocation_and_jobs(
+            summary.history_id, summary.workflow_id, summary.invocation_id, assert_ok=False
+        )
+        assert self._outcomes(summary.invocation_id) == ["continue", "continue", "stop"]
+        output = self.workflow_populator.get_invocation(summary.invocation_id)["outputs"]["o1"]["id"]
+        content = self.dataset_populator.get_history_dataset_content(
+            summary.history_id, dataset_id=output, wait=False, assert_ok=False
+        )
+        assert content.strip() == "4"
+        failed_jobs = self.dataset_populator.history_jobs_for_tool(summary.history_id, "job_properties")
+        assert [job["state"] for job in failed_jobs] == ["error"] * 3
+
+    def test_loop_reading_the_output_of_a_failed_body_job(self):
+        body = """
+class: GalaxyWorkflow
+inputs:
+  i1: data
+outputs:
+  o1:
+    outputSource: fail/out_file1
+steps:
+  fail:
+    tool_id: job_properties
+    state:
+      thebool: true
+      failbool: true
+"""
+        workflow = f"""
+class: GalaxyWorkflow
+inputs:
+  i1: data
+outputs:
+  o1:
+    outputSource: loop/o1
+steps:
+  loop:
+    in:
+      i1: i1
+    when: $(inputs.i1.path !== null)
+    loop:
+      i1: o1
+    run:
+{indent(body, " " * 6)}
+"""
+        invocation = self._run_failing(workflow, {"i1": {"value": "1.txt", "type": "File"}})
+        assert invocation["messages"][0]["reason"] == "dataset_failed"
         assert self._outcomes(invocation["id"]) == ["failed"]
 
     def _collection_loop(self, body_step: str) -> str:
@@ -1534,22 +1518,6 @@ steps:
             [{"identifier": "a", "content": "1"}],
         )
         assert message["details"] == "Loop input 'i1' takes a dataset collection, output 'o1' is not one."
-
-    def test_loop_mapped_over_refused_at_run_request(self):
-        # The saved types match, the supplied collection is nested deeper than the loop takes.
-        workflow_id = self._create(self._collection_loop("tool_id: __SORTLIST__\nin:\n  input: i1\n"))
-        history_id = self.dataset_populator.new_history()
-        hdca = self.dataset_collection_populator.create_list_of_list_in_history(history_id, wait=True).json()
-        response = self.workflow_populator.invoke_workflow_raw(
-            workflow_id,
-            {
-                "history_id": history_id,
-                "inputs": {"0": {"src": "hdca", "id": hdca["id"]}},
-                "inputs_by": "step_index",
-            },
-        )
-        self._assert_status_code_is(response, 400)
-        assert "mapping over a loop step is not supported" in response.json()["err_msg"]
 
     def test_loop_default_stepinput(self):
         # The step input's default is the first iteration's i1, which the loop's valueFrom then counts up:
@@ -1751,11 +1719,8 @@ steps:
 {indent(ADD_TWO_BODY, " " * 6)}
 """
         summary = self._run(workflow, {"i1": {"value": 1, "type": "raw"}})
-        iterations = [
-            self.workflow_populator.get_invocation(iteration["subworkflow_invocation_id"])
-            for iteration in self._iterations(summary.invocation_id)
-        ]
-        i2_values = {iteration["output_values"]["o2"] for iteration in iterations}
+        iterations = self._rounds(summary.invocation_id)
+        i2_values = {loop_round["output_values"]["o2"] for loop_round in iterations}
         assert len(i2_values) == 1, i2_values
         (i2,) = i2_values
         assert len(iterations) == 3
@@ -1843,9 +1808,9 @@ steps:
         summary = self._run(workflow, {"i1": {"value": 1, "type": "raw"}, "i2": {"value": 1, "type": "raw"}})
         assert self._output_list(summary, "o1") == ("list", [12, 22, 32])
         outer_iterations = self._iterations(summary.invocation_id, "loop1")
-        assert [
-            len(self._iterations(iteration["subworkflow_invocation_id"], "loop2")) for iteration in outer_iterations
-        ] == [2, 2, 2]
+        inner_rounds = self._rounds(outer_iterations[0]["subworkflow_invocation_id"], "loop2")
+        inner_round_counts = Counter(loop_round["parent_round_id"] for loop_round in inner_rounds)
+        assert list(inner_round_counts.values()) == [2, 2, 2]
 
     def test_validate_loop_fail_step_input_on_data(self):
         # A default or a valueFrom on a dataset input of the loop step is not supported.
@@ -2026,8 +1991,8 @@ class TestWorkflowLoopExport(BaseWorkflowLoopIntegrationTestCase, UsesCeleryTask
         store_path = self.workflow_populator.download_invocation_to_store(summary.invocation_id, extension="tgz")
         history_id = self.dataset_populator.new_history()
         imported = self.workflow_populator.create_invocation_from_store(history_id, store_path=store_path)
-        # The store holds the invocation and its three iterations.
-        assert len(imported) == 4
+        # The store holds the invocation and the one of its loop's body.
+        assert len(imported) == 2
         imported_root = next(
             invocation
             for invocation in imported

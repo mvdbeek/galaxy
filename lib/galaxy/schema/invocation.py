@@ -397,10 +397,20 @@ class InvocationStepIteration(Model):
     """One iteration of a workflow loop step"""
 
     iteration: int = Field(..., title="Iteration", description="The number of the iteration, starting at 0.")
+    element_index: int = Field(
+        default=0,
+        title="Element index",
+        description="The position of the element that this iteration is of, when the loop is mapped over a collection.",
+    )
+    element_identifiers: list[str] | None = Field(
+        default=None,
+        title="Element identifiers",
+        description="The identifiers of the element that this iteration is of, outermost first. Null when the loop is not mapped over a collection.",
+    )
     subworkflow_invocation_id: EncodedDatabaseIdField = Field(
         ...,
         title="Subworkflow invocation ID",
-        description="The encoded ID of the subworkflow invocation that runs this iteration.",
+        description="The encoded ID of the subworkflow invocation that runs the iterations, the same for all of them.",
     )
     loop_outcome: LoopOutcome | None = Field(
         default=None,
@@ -484,6 +494,36 @@ class InvocationStep(Model, WithModelClass):
         [],
         title="Iterations",
         description="The iterations of a workflow loop step, in order. Empty for other steps.",
+    )
+
+
+class InvocationLoopRound(Model):
+    """One round of the loop that a workflow invocation is the body of."""
+
+    id: EncodedDatabaseIdField = Field(..., title="ID", description="The encoded ID of the round.")
+    parent_round_id: EncodedDatabaseIdField | None = Field(
+        None,
+        title="Parent round ID",
+        description="The encoded ID of the round of the enclosing loop, for a loop inside another one.",
+    )
+    iteration: int = Field(..., title="Iteration", description="The number of the round, starting at 0.")
+    element_index: int = Field(
+        ...,
+        title="Element index",
+        description="The position of the element that this round is of, when the loop is mapped over a collection.",
+    )
+    element_identifiers: list[str] | None = Field(
+        None,
+        title="Element identifiers",
+        description="The identifiers of the element that this round is of, outermost first. Null when the loop is not mapped over a collection.",
+    )
+    state: str = Field(..., title="State", description="How far this round is scheduled.")
+    loop_outcome: LoopOutcome | None = Field(
+        None, title="Loop outcome", description="What the loop decided after this round. Null until then."
+    )
+    steps: list[InvocationStep] = Field([], title="Steps", description="The steps of this round.")
+    output_values: dict[str, Any] = Field(
+        {}, title="Output values", description="The workflow outputs of this round that are parameter values."
     )
 
 

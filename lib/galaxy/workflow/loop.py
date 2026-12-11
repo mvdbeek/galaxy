@@ -2,20 +2,21 @@
 
 The step's ``when`` expression is evaluated before every iteration on the input object of the
 iteration about to run. Inputs named in the loop take the output of the previous iteration that
-their rule names, all other inputs keep the value they had in the first iteration. Each iteration
-is a child invocation, registered with its ``iteration`` number and ``loop_outcome``. The
-scheduler side is ``WorkflowProgress.execute_loop`` in ``galaxy.workflow.run``.
+their rule names, all other inputs keep the value they had in the first iteration. All iterations
+belong to one child invocation, each as a ``WorkflowInvocationLoopRound``. The scheduler side is
+``galaxy.workflow.loop_run``.
 """
 
 import re
-from collections.abc import Callable
-from copy import deepcopy
+from collections.abc import (
+    Callable,
+    Iterator,
+)
 from enum import StrEnum
 from typing import (
     Any,
     TYPE_CHECKING,
 )
-from uuid import uuid4
 
 from pydantic import (
     BaseModel,
@@ -24,24 +25,16 @@ from pydantic import (
     model_validator,
     ValidationError,
 )
-from sqlalchemy import (
-    func,
-    select,
-    union_all,
-)
 
 from galaxy import model
 from galaxy.exceptions import (
     ConfigDoesNotAllowException,
     RequestParameterInvalidException,
 )
-from galaxy.model.base import ensure_object_added_to_session
 from galaxy.schema.invocation import (
     FailureReason,
     InvocationFailureLoopFailed,
     InvocationFailureOutputNotFound,
-    InvocationUnexpectedFailure,
-    LoopOutcome,
 )
 from galaxy.tools.expressions.evaluation import (
     ExpressionTemplateError,
@@ -49,15 +42,15 @@ from galaxy.tools.expressions.evaluation import (
 )
 from galaxy.tools.parameters.workflow_utils import NO_REPLACEMENT
 from galaxy.workflow.modules import (
+    DelayedWorkflowEvaluation,
     FailWorkflowEvaluation,
     is_null_or_skipped,
+    STEP_OUTPUT_DELAYED,
     subworkflow_output_label,
     workflow_step_name,
 )
 
 if TYPE_CHECKING:
-    from sqlalchemy.orm import Session
-
     from galaxy.model import (
         Workflow,
         WorkflowStep,
@@ -161,8 +154,6 @@ def _validate_steps(workflow: "Workflow") -> None:
         if step.loop is not None:
             _validate_loop_step(step)
         if step.subworkflow is not None:
-            if step.loop is None and workflow_has_loop(step.subworkflow) and _statically_mapped_over(step):
-                raise RequestParameterInvalidException(_mapping_message(step))
             _validate_steps(step.subworkflow)
 
 
@@ -233,8 +224,6 @@ def _validate_loop_step(step: "WorkflowStep") -> None:
                     f"Step {name}: the valueFrom (value_from) of loop input '{input_name}' uses input '{unconnected}', "
                     "which is not connected."
                 )
-    if _statically_mapped_over(step):
-        raise RequestParameterInvalidException(_mapping_message(step))
 
 
 def _is_parameter_output(step: "WorkflowStep", output_name: str | None) -> bool:
@@ -313,135 +302,49 @@ def _validate_loop_default(step_name: str, input_name: str, subworkflow_input: "
         )
 
 
-def validate_loop_request(workflow: "Workflow", inputs: dict[int, Any]) -> None:
-    """Refuse a run request whose collection inputs would map over a loop step they are connected to."""
-    for step in workflow.steps:
-        if step.subworkflow is None or (step.loop is None and not workflow_has_loop(step.subworkflow)):
-            continue
-        for connection in step.input_connections:
-            supplied = inputs.get(connection.output_step.id)
-            if isinstance(supplied, model.HistoryDatasetCollectionAssociation) and _maps_over(
-                supplied.collection.collection_type, connection.input_subworkflow_step
-            ):
-                raise RequestParameterInvalidException(_mapping_message(step))
-
-
-def _statically_mapped_over(step: "WorkflowStep") -> bool:
-    """Whether a collection input step connected to ``step`` is deeper than the subworkflow input it feeds."""
-    return any(
-        connection.output_step.type == "data_collection_input"
-        and _maps_over(
-            (connection.output_step.tool_inputs or {}).get("collection_type"), connection.input_subworkflow_step
-        )
-        for connection in step.input_connections
-    )
-
-
-def _maps_over(collection_type: str | None, subworkflow_input: "WorkflowStep | None") -> bool:
-    if not collection_type or subworkflow_input is None:
-        return False
-    if subworkflow_input.type != "data_collection_input":
-        return True
-    input_type = (subworkflow_input.tool_inputs or {}).get("collection_type")
-    return bool(input_type) and collection_type.endswith(f":{input_type}")
-
-
-def _mapping_message(step: "WorkflowStep") -> str:
-    if step.loop is not None:
-        return f"Step {workflow_step_name(step)}: mapping over a loop step is not supported."
-    return f"Step {workflow_step_name(step)}: mapping over a subworkflow that contains a loop is not supported."
-
-
-def copy_invocation_request(template: model.WorkflowInvocation) -> model.WorkflowInvocation:
-    """Copy the request of a child invocation, as created at request time, to run another iteration.
-
-    Nested subworkflow steps get a fresh copy of their own request-time child, so an inner loop
-    starts again from its first iteration.
-    """
-    child = model.WorkflowInvocation()
-    child.uuid = uuid4()
-    child.state = model.WorkflowInvocation.states.NEW
-    child.workflow = template.workflow
-    ensure_object_added_to_session(child, object_in_session=template)
-    child.history = template.history
-    child.input_parameters = [
-        model.WorkflowRequestInputParameter(name=parameter.name, value=parameter.value, type=parameter.type)
-        for parameter in template.input_parameters
-    ]
-    child.step_states = [
-        model.WorkflowRequestStepState(workflow_step=step_state.workflow_step, value=deepcopy(step_state.value))
-        for step_state in template.step_states
-    ]
-    first_associations: dict[int, model.WorkflowInvocationToSubworkflowInvocationAssociation] = {}
-    for association in template.subworkflow_invocations:
-        current = first_associations.get(association.workflow_step_id)
-        if current is None or (association.iteration or 0) < (current.iteration or 0):
-            first_associations[association.workflow_step_id] = association
-    for association in first_associations.values():
-        nested = copy_invocation_request(association.subworkflow_invocation)
-        nested_association = child.attach_subworkflow_invocation_for_step(association.workflow_step, nested)
-        nested_association.iteration = association.iteration
-    return child
-
-
 def loop_failure(step: "WorkflowStep", details: str) -> FailWorkflowEvaluation:
     return FailWorkflowEvaluation(
         why=InvocationFailureLoopFailed(reason=FailureReason.loop_failed, workflow_step_id=step.id, details=details)
     )
 
 
-def iteration_outputs(iteration: model.WorkflowInvocation) -> dict[str, Any]:
-    """Return the recorded outputs of an iteration's subworkflow invocation, by output label."""
-    outputs: dict[str, Any] = {}
-    for output_dataset in iteration.output_datasets:
-        outputs[subworkflow_output_label(output_dataset.workflow_output)] = output_dataset.dataset
-    for output_collection in iteration.output_dataset_collections:
-        outputs[subworkflow_output_label(output_collection.workflow_output)] = output_collection.dataset_collection
-    for output_value in iteration.output_values:
-        value = output_value.value
-        if isinstance(value, dict) and value.get("__class__") == "NoReplacement":
-            value = NO_REPLACEMENT
-        outputs[subworkflow_output_label(output_value.workflow_output)] = value
-    return outputs
+def collect_rounds(
+    step: "WorkflowStep", rounds_by_sample: list[list[dict[str, Any]]], skipped_outputs: dict[str, Any]
+) -> dict[str, tuple[str, list[model.DatasetCollection]]]:
+    """Collect each output of all rounds of every sample into new lists, in round order.
 
-
-def all_iterations_outputs(
-    step: "WorkflowStep",
-    history: model.History,
-    outputs_per_iteration: list[dict[str, Any]],
-    skipped_outputs: dict[str, Any],
-) -> dict[str, model.HistoryDatasetCollectionAssociation]:
-    """Collect each output of all iterations into a new list, in iteration order.
-
-    Element identifiers are the iteration numbers. A dataset output gives a ``list``, a
-    collection output of type T a ``list:T`` of the iterations' collections. The elements are
-    the iterations' own datasets and collections, not copies: deleting or purging one of them
-    affects the element. A skipped output is an element too, an expression.json dataset holding
-    null, which a downstream step mapping over the list receives. Without iterations the lists
-    are empty, ``list:T`` if the skipped first iteration's output is a collection of type T and
-    a plain ``list`` otherwise.
+    Returns the collection type of the lists and the list of each sample, by output. Element
+    identifiers are the numbers of the rounds. A dataset output gives a ``list``, a collection
+    output of type T a ``list:T`` of the rounds' collections. The elements are the rounds' own
+    datasets and collections, not copies: deleting or purging one of them affects the element. A
+    skipped output is an element too, an expression.json dataset holding null, which a downstream
+    step mapping over the list receives. Without rounds the lists are empty, ``list:T`` if the
+    skipped first round's output is a collection of type T and a plain ``list`` otherwise.
 
     Every output is checked before any list is built, so a failure leaves nothing behind.
     """
     assert step.subworkflow
     element_types: dict[str, str | None] = {}
-    values_by_label: dict[str, list[Any]] = {}
+    values_by_label: dict[str, list[list[Any]]] = {}
     for workflow_output in step.subworkflow.workflow_outputs:
         label = subworkflow_output_label(workflow_output)
-        values = [outputs.get(label, NO_REPLACEMENT) for outputs in outputs_per_iteration]
+        values = [[outputs.get(label, NO_REPLACEMENT) for outputs in rounds] for rounds in rounds_by_sample]
         types: set[str | None] = set()
-        for index, value in enumerate(values):
-            if isinstance(value, model.HistoryDatasetAssociation):
-                types.add(None)
-            elif isinstance(value, model.HistoryDatasetCollectionAssociation):
-                types.add(value.collection.collection_type)
-            else:
-                raise loop_failure(step, f"Loop iteration {index} has no dataset or collection for output '{label}'.")
+        for rounds in values:
+            for index, value in enumerate(rounds):
+                if isinstance(value, model.HistoryDatasetAssociation):
+                    types.add(None)
+                elif isinstance(value, model.HistoryDatasetCollectionAssociation):
+                    types.add(value.collection.collection_type)
+                else:
+                    raise loop_failure(
+                        step, f"Loop iteration {index} has no dataset or collection for output '{label}'."
+                    )
         if len(types) > 1:
             raise loop_failure(
                 step, f"Output '{label}' is a different kind of dataset or collection between iterations."
             )
-        if values:
+        if types:
             element_types[label] = types.pop()
         elif isinstance(skipped := skipped_outputs.get(label), model.HistoryDatasetCollectionAssociation):
             element_types[label] = skipped.collection.collection_type
@@ -451,29 +354,65 @@ def all_iterations_outputs(
     collected = {}
     for label, values in values_by_label.items():
         element_type = element_types[label]
-        collection = model.DatasetCollection(
-            collection_type="list" if element_type is None else f"list:{element_type}", element_count=len(values)
-        )
-        for index, value in enumerate(values):
-            element = value if isinstance(value, model.HistoryDatasetAssociation) else value.collection
-            model.DatasetCollectionElement(
-                collection=collection, element=element, element_index=index, element_identifier=str(index)
-            )
-        collected[label] = history.add_dataset_collection(
-            model.HistoryDatasetCollectionAssociation(
-                collection=collection, name=f"{label} (all iterations)", visible=_output_shown(step, label)
-            )
+        collection_type = "list" if element_type is None else f"list:{element_type}"
+        collected[label] = (
+            collection_type,
+            [
+                _collection(collection_type, [(str(index), _element(value)) for index, value in enumerate(rounds)])
+                for rounds in values
+            ],
         )
     return collected
 
 
-def _output_shown(step: "WorkflowStep", output_name: str) -> bool:
+def mapped_collection(structure: Any, elements: Iterator[Any], element_type: str | None) -> model.DatasetCollection:
+    """Build the collection of one output of all samples, in the structure of the mapped-over collections.
+
+    ``elements`` holds each sample's dataset, or its collection of type ``element_type``.
+    """
+    collection_type = structure.collection_type_description.collection_type
+    return _collection(
+        f"{collection_type}:{element_type}" if element_type else collection_type,
+        [
+            (identifier, next(elements) if child.is_leaf else mapped_collection(child, elements, element_type))
+            for identifier, child in structure.children
+        ],
+    )
+
+
+def _element(value: Any) -> Any:
+    return value.collection if isinstance(value, model.HistoryDatasetCollectionAssociation) else value
+
+
+def _collection(collection_type: str, elements: list[tuple[str, Any]]) -> model.DatasetCollection:
+    collection = model.DatasetCollection(collection_type=collection_type, element_count=len(elements))
+    for index, (identifier, element) in enumerate(elements):
+        model.DatasetCollectionElement(
+            collection=collection, element=element, element_index=index, element_identifier=identifier
+        )
+    return collection
+
+
+def output_shown(step: "WorkflowStep", output_name: str) -> bool:
     """Whether a step output is shown: unless its workflow marks outputs and not this one, as the editor hides them."""
     workflow_outputs = list(step.workflow.workflow_outputs) if step.workflow else []
     return not workflow_outputs or any(
         workflow_output.workflow_step is step and workflow_output.output_name == output_name
         for workflow_output in workflow_outputs
     )
+
+
+def read_inputs(expression: str, inputs: dict[str, Any]) -> dict[str, Any]:
+    """Return the inputs that ``expression`` reads, all of them when that can't be told.
+
+    Reading a dataset waits for its job, so an expression gets only those it names.
+    """
+    if re.search(r"\binputs\b", INPUT_REFERENCE.sub("", expression)):
+        return dict(inputs)
+    names = {match.group(1) or match.group(2) for match in INPUT_REFERENCE.finditer(expression)}
+    if not names <= inputs.keys():
+        return dict(inputs)
+    return {name: inputs[name] for name in inputs if name in names}
 
 
 def next_iteration_inputs(
@@ -508,15 +447,22 @@ def next_iteration_inputs(
 
 def _previous_output(step: "WorkflowStep", previous_outputs: dict[str, Any], source: str) -> Any:
     if source not in previous_outputs:
-        raise FailWorkflowEvaluation(
-            why=InvocationFailureOutputNotFound(
-                reason=FailureReason.output_not_found,
-                workflow_step_id=step.id,
-                output_name=source,
-                dependent_workflow_step_id=step.id,
-            )
+        raise output_not_found(step, source)
+    value = previous_outputs[source]
+    if value is STEP_OUTPUT_DELAYED:
+        raise DelayedWorkflowEvaluation(why=f"output [{source}] of the loop has not been created yet", inherited=True)
+    return value
+
+
+def output_not_found(step: "WorkflowStep", output_name: str) -> FailWorkflowEvaluation:
+    return FailWorkflowEvaluation(
+        why=InvocationFailureOutputNotFound(
+            reason=FailureReason.output_not_found,
+            workflow_step_id=step.id,
+            output_name=output_name,
+            dependent_workflow_step_id=step.id,
         )
-    return previous_outputs[source]
+    )
 
 
 def _pick_value(step: "WorkflowStep", input_name: str, pick_value: LoopPickValue | None, values: list[Any]) -> Any:
@@ -539,39 +485,6 @@ def _pick_value(step: "WorkflowStep", input_name: str, pick_value: LoopPickValue
 def _is_null(value: Any, step: "WorkflowStep") -> bool:
     # A skipped job's outputs are expression.json datasets holding null, as for a pick_value step.
     return value is None or is_null_or_skipped(value, step)
-
-
-def recorded_loop_inputs(
-    step: "WorkflowStep", loop: WorkflowLoop, iteration: model.WorkflowInvocation
-) -> dict[str, Any]:
-    """Return the looped inputs recorded for an iteration when it was allocated."""
-    assert step.subworkflow
-    labels = {
-        input_step.id: input_step.label
-        for input_step in step.subworkflow.input_steps
-        if input_step.label in loop.inputs
-    }
-    inputs: dict[str, Any] = dict.fromkeys(loop.inputs, NO_REPLACEMENT)
-    for dataset in iteration.input_datasets:
-        if dataset.workflow_step_id in labels:
-            inputs[labels[dataset.workflow_step_id]] = dataset.dataset
-    for collection in iteration.input_dataset_collections:
-        if collection.workflow_step_id in labels:
-            inputs[labels[collection.workflow_step_id]] = collection.dataset_collection
-    for parameter in iteration.input_step_parameters:
-        if parameter.workflow_step_id in labels:
-            inputs[labels[parameter.workflow_step_id]] = parameter.parameter_value
-    return inputs
-
-
-def record_loop_inputs(
-    step: "WorkflowStep", loop: WorkflowLoop, iteration: model.WorkflowInvocation, inputs: dict[str, Any]
-) -> None:
-    """Record the looped inputs of a new iteration, so later passes read them back instead of recomputing."""
-    assert step.subworkflow
-    for input_step in step.subworkflow.input_steps:
-        if input_step.label in loop.inputs and inputs[input_step.label] is not NO_REPLACEMENT:
-            iteration.add_input(inputs[input_step.label], step=input_step)
 
 
 def check_feedback(
@@ -622,51 +535,3 @@ def _collection_shape(collection: model.DatasetCollection) -> tuple[Any, ...]:
             for element in collection.elements
         ),
     )
-
-
-def iteration_job_states(session: "Session", invocation_id: int) -> dict[str, int]:
-    """Return each state of the jobs of an invocation and its nested subworkflow invocations,
-    with the lowest id of a job in that state.
-
-    One query, whatever the number of jobs and nested invocations.
-    """
-    association = model.WorkflowInvocationToSubworkflowInvocationAssociation
-    tree = (
-        select(model.WorkflowInvocation.id)
-        .where(model.WorkflowInvocation.id == invocation_id)
-        .cte("loop_iteration_invocations", recursive=True)
-    )
-    # UNION rather than UNION ALL: the same result for a tree, and it ends on a cycle.
-    tree = tree.union(
-        select(association.subworkflow_invocation_id).where(association.workflow_invocation_id == tree.c.id)
-    )
-    step = model.WorkflowInvocationStep
-    job_association = model.ImplicitCollectionJobsJobAssociation
-    in_tree = step.workflow_invocation_id.in_(select(tree.c.id))
-    jobs = union_all(
-        select(model.Job.id, model.Job.state).join(step, step.job_id == model.Job.id).where(in_tree),
-        select(model.Job.id, model.Job.state)
-        .join(job_association, job_association.job_id == model.Job.id)
-        .join(step, step.implicit_collection_jobs_id == job_association.implicit_collection_jobs_id)
-        .where(in_tree),
-    ).subquery()
-    rows = session.execute(select(jobs.c.state, func.min(jobs.c.id)).group_by(jobs.c.state))
-    return {state: job_id for state, job_id in rows if state is not None}
-
-
-def fail_unstarted_iteration(association: model.WorkflowInvocationToSubworkflowInvocationAssociation) -> None:
-    """Record a failed iteration whose subworkflow invocation never ran, and fail that invocation and its
-    request-time children, so that none of them waits to be scheduled."""
-    association.loop_outcome = LoopOutcome.FAILED
-    pending = [association.subworkflow_invocation]
-    while pending:
-        invocation = pending.pop()
-        if invocation.state == model.WorkflowInvocation.states.NEW:
-            invocation.state = model.WorkflowInvocation.states.FAILED
-            invocation.add_message(
-                InvocationUnexpectedFailure(
-                    reason=FailureReason.unexpected_failure,
-                    details="The loop ended before this iteration started.",
-                )
-            )
-            pending.extend(nested.subworkflow_invocation for nested in invocation.subworkflow_invocations)
