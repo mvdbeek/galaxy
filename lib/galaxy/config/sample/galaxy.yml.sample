@@ -2563,10 +2563,11 @@ galaxy:
   # (e.g. a specific bwrap invocation, nsjail, or firejail). The value
   # is tokenized and used verbatim on all platforms, with the configured
   # Python interpreter and worker script appended. A workflow loop uses
-  # one worker for many expressions, for as long as a scheduling pass of
-  # the workflow takes: the command must pass stdin and stdout on as
-  # they come, and what it limits per process, such as CPU time, is
-  # shared by these expressions.
+  # one worker for many expressions, until the workflow is scheduled or
+  # the worker wasn't used for about a minute: the command must pass
+  # stdin and stdout on as they come, and what it limits per process,
+  # such as CPU time, is shared by these expressions. Each workflow
+  # handler keeps up to four of these workers.
   #expression_evaluation_isolation_command: ''
 
   # Enables and disables OpenID Connect (OIDC) support.

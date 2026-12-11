@@ -509,6 +509,7 @@ class WorkflowRequestMonitor(Monitors):
                         return
 
                     self.__schedule(workflow_scheduler_id, workflow_scheduler)
+                    workflow_scheduler.after_scheduling()
                 log.trace(monitor_step_timer.to_str())
             except Exception:
                 log.exception("An exception occured scheduling while scheduling workflows")

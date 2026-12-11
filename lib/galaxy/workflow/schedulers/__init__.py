@@ -43,3 +43,6 @@ class ActiveWorkflowSchedulingPlugin(WorkflowSchedulingPlugin, metaclass=ABCMeta
         """Schedule the workflow invocation and return any scheduling
         dependencies that should be tracked for the next iteration.
         """
+
+    def after_scheduling(self) -> None:
+        """Called after each time that all active invocations had their turn, on the thread that calls ``schedule``."""

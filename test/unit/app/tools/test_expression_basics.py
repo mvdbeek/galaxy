@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 import psutil
 import pytest
@@ -29,6 +30,7 @@ from galaxy_ext.expressions.js_engine import (
     _bubblewrap_command,
     evaluate_program,
     ExpressionWorker,
+    ExpressionWorkers,
     resolve_isolation_command,
     SandboxedJSEngine,
 )
@@ -655,3 +657,99 @@ def test_shared_worker_leaves_no_process_behind(worker):
 def test_shared_worker_in_bubblewrap(worker):
     sandbox = resolve_isolation_command("bubblewrap")
     assert [worker.evaluate(f"JSON.stringify({i})", sandbox_command=sandbox) for i in range(3)] == [0, 1, 2]
+
+
+@pytest.fixture
+def workers():
+    workers = ExpressionWorkers()
+    yield workers
+    workers.close()
+
+
+def _use(workers, purpose):
+    with workers.lease(purpose) as worker:
+        assert worker.evaluate("JSON.stringify(42)") == 42
+        return worker._proc
+
+
+def test_workers_are_kept_per_purpose(workers, worker_starts):
+    first, second = _use(workers, 1), _use(workers, 2)
+    assert first is not second
+    assert _use(workers, 1) is first
+    assert _use(workers, 2) is second
+    assert len(worker_starts) == 2
+
+
+def test_workers_kept_are_limited(workers, worker_starts, monkeypatch):
+    monkeypatch.setattr(js_engine, "MAX_KEPT_WORKERS", 2)
+    for _ in range(3):
+        procs = [_use(workers, purpose) for purpose in range(3)]
+        assert [proc.poll() for proc in procs] == [None, None, 0]
+    # Those that were kept were used again, although more than can be kept take turns.
+    assert len(worker_starts) == 2 + 3
+
+
+def test_idle_workers_end(workers, monkeypatch):
+    now = 1000.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    first = _use(workers, 1)
+    now += js_engine.WORKER_IDLE_SECONDS - 1
+    second = _use(workers, 2)
+    workers.discard_idle()
+    assert first.poll() is None and second.poll() is None
+    now += 2
+    with workers.lease(2):
+        workers.discard_idle()
+        assert first.returncode == 0 and second.poll() is None
+    assert _use(workers, 2) is second
+
+
+def test_workers_are_leased_to_one_user_at_a_time(workers):
+    with workers.lease(1) as worker, workers.lease(1) as other:
+        assert worker is not other
+        worker.evaluate("JSON.stringify(1)")
+        other.evaluate("JSON.stringify(1)")
+        procs = {worker._proc, other._proc}
+    assert sorted(proc.poll() is None for proc in procs) == [False, True]
+    assert _use(workers, 1) in procs
+
+
+def test_workers_that_exited_are_replaced(workers):
+    first = _use(workers, 1)
+    os.kill(first.pid, signal.SIGKILL)
+    second = _use(workers, 1)
+    assert second is not first
+    os.kill(second.pid, signal.SIGKILL)
+    wait_on(lambda: second.poll() is not None or None, "worker to end", timeout=10)
+    workers.discard_idle()
+    assert not workers._kept
+
+
+def test_workers_not_started_are_not_kept(workers):
+    with workers.lease(1) as worker:
+        do_eval("$(inputs.i)", {"i": 1}, worker=worker)
+    assert not workers._kept
+
+
+def test_workers_are_kept_after_an_error(workers):
+    with pytest.raises(JavascriptException), workers.lease(1) as worker:
+        worker.evaluate("JSON.stringify(1)")
+        proc = worker._proc
+        worker.evaluate("throw new TypeError('wrong')")
+    assert _use(workers, 1) is proc
+
+
+def test_workers_end_when_discarded_or_closed(workers):
+    first, second = _use(workers, 1), _use(workers, 2)
+    workers.discard(1)
+    workers.discard(3)
+    assert first.returncode == 0 and second.poll() is None
+    with workers.lease(4) as in_use:
+        in_use.evaluate("JSON.stringify(1)")
+        proc = in_use._proc
+        workers.close()
+        assert second.returncode == 0
+        # Galaxy may shut down while a workflow is being scheduled.
+        assert in_use.evaluate("JSON.stringify(42)") == 42
+    assert proc.returncode == 0
+    assert _use(workers, 5).returncode == 0

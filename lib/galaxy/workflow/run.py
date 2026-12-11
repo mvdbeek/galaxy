@@ -1,3 +1,4 @@
+import contextlib
 import logging
 import uuid
 from collections.abc import MutableMapping
@@ -35,7 +36,10 @@ from galaxy.schema.invocation import (
     InvocationWarningWorkflowOutputNotFound,
     WarningReason,
 )
-from galaxy.tools.expressions import ExpressionWorker
+from galaxy.tools.expressions import (
+    ExpressionWorker,
+    ExpressionWorkers,
+)
 from galaxy.tools.parameters.basic import raw_to_galaxy
 from galaxy.tools.parameters.workflow_utils import (
     is_runtime_value,
@@ -85,9 +89,10 @@ def schedule(
     workflow: "Workflow",
     workflow_run_config: WorkflowRunConfig,
     workflow_invocation: WorkflowInvocation,
+    expression_workers: ExpressionWorkers | None = None,
 ) -> SchedulingDependencies:
     _outputs, _workflow_invocation, scheduling_dependencies = __invoke(
-        trans, workflow, workflow_run_config, workflow_invocation
+        trans, workflow, workflow_run_config, workflow_invocation, expression_workers=expression_workers
     )
     return scheduling_dependencies
 
@@ -98,6 +103,7 @@ def __invoke(
     workflow_run_config: WorkflowRunConfig,
     workflow_invocation: WorkflowInvocation | None = None,
     populate_state: bool = False,
+    expression_workers: ExpressionWorkers | None = None,
 ) -> tuple[WorkflowOutputsType, WorkflowInvocation, SchedulingDependencies]:
     """Run the supplied workflow in the supplied target_history."""
     if populate_state:
@@ -113,6 +119,7 @@ def __invoke(
         workflow,
         workflow_run_config,
         workflow_invocation=workflow_invocation,
+        expression_workers=expression_workers,
     )
     workflow_invocation = invoker.workflow_invocation
     outputs = {}
@@ -186,6 +193,7 @@ class WorkflowInvoker:
         workflow_run_config: WorkflowRunConfig,
         workflow_invocation: WorkflowInvocation | None = None,
         progress: Optional["WorkflowProgress"] = None,
+        expression_workers: ExpressionWorkers | None = None,
     ) -> None:
         self.trans = trans
         self.workflow = workflow
@@ -220,6 +228,7 @@ class WorkflowInvoker:
                 copy_inputs_to_history=workflow_run_config.copy_inputs_to_history,
                 use_cached_job=workflow_run_config.use_cached_job,
                 replacement_dict=workflow_run_config.replacement_dict,
+                expression_workers=expression_workers,
             )
         self.progress = progress
 
@@ -471,11 +480,14 @@ class WorkflowProgress:
         when_values=None,
         loop_scope: LoopScope | None = None,
         parent: Optional["WorkflowProgress"] = None,
+        expression_workers: ExpressionWorkers | None = None,
     ) -> None:
         self.outputs: dict[int, Any] = {}
         self.loop_scope = loop_scope
         # Runs the expressions of a loop, instead of a worker process for each of them.
         self.expression_worker: ExpressionWorker | None = parent.expression_worker if parent else None
+        # Keeps that worker for the next pass.
+        self.expression_workers: ExpressionWorkers | None = parent.expression_workers if parent else expression_workers
         # The invocation that the monitor scheduled in this pass.
         self.scheduled_invocation_id: int | None = parent.scheduled_invocation_id if parent else workflow_invocation.id
         # Whether only the parent invocation's step can schedule this invocation, and not the monitor.
@@ -1108,14 +1120,17 @@ class WorkflowProgress:
         if self.expression_worker:
             loop_run.run()
             return
-        # One worker for this pass and loop, with the loops and subworkflows inside it: their expressions
-        # are all those of one workflow, run for one user.
-        self.expression_worker = ExpressionWorker()
-        try:
-            loop_run.run()
-        finally:
-            self.expression_worker.close()
-            self.expression_worker = None
+        # One worker for the loops of the invocation that the monitor scheduled and the subworkflows inside
+        # them: their expressions are all those of one workflow, run for one user.
+        with (
+            self.expression_workers.lease(self.scheduled_invocation_id)
+            if self.expression_workers
+            else contextlib.closing(ExpressionWorker())
+        ) as self.expression_worker:
+            try:
+                loop_run.run()
+            finally:
+                self.expression_worker = None
 
     def loop_round_invoker(
         self,

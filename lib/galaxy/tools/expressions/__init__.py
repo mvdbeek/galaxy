@@ -2,6 +2,7 @@ from galaxy_ext.expressions.js_engine import (
     evaluate,
     ExpressionWorker,
     ExpressionWorkerError,
+    ExpressionWorkers,
     register,
     resolve_isolation_command,
 )
@@ -27,6 +28,7 @@ __all__ = (
     "ExpressionTemplateError",
     "ExpressionWorker",
     "ExpressionWorkerError",
+    "ExpressionWorkers",
     "find_engine",
     "register",
     "resolve_isolation_command",

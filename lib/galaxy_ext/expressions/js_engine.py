@@ -22,7 +22,11 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import (
+    Hashable,
+    Iterator,
+    Sequence,
+)
 from typing import (
     Any,
     cast,
@@ -61,6 +65,12 @@ SUBPROCESS_GRACE_SECONDS = 10.0
 
 # How long a worker that is done gets to exit by itself, with its wrapper, before it is killed.
 WORKER_EXIT_SECONDS = 5.0
+
+# How long a worker that isn't in use is kept.
+WORKER_IDLE_SECONDS = 60.0
+
+# How many workers that aren't in use a Galaxy process keeps, each a Python process.
+MAX_KEPT_WORKERS = 4
 
 # Config values that select the built-in bubblewrap recipe instead of a literal command.
 BUBBLEWRAP_KEYWORDS = frozenset({"bubblewrap", "bwrap"})
@@ -280,7 +290,7 @@ class ExpressionWorker:
     Each program runs in its own QuickJS context and with its own time and memory limits, but
     in the same process. A program that breaks out of QuickJS could therefore tamper with those
     that come after it: share a worker only between programs of one user and one purpose. A
-    worker that ends, hangs or doesn't keep to the protocol is replaced. For use by one thread.
+    worker that ends, hangs or doesn't keep to the protocol is replaced. For use by one thread at a time.
     """
 
     def __init__(self) -> None:
@@ -302,6 +312,10 @@ class ExpressionWorker:
                 raise
             # Maybe a limit that the wrapper sets for a process, used up by the programs before this one.
             return _decode_response(self._request(argv, request, timeout))
+
+    @property
+    def running(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
 
     def _request(self, argv: list[str], request: bytes, timeout: float) -> bytes:
         try:
@@ -395,6 +409,65 @@ class ExpressionWorker:
                 _kill(proc)
         if stderr:
             stderr.close()
+
+
+class ExpressionWorkers:
+    """Keeps the worker of each purpose for the next time it is needed. Can be used by several threads."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        # Each with when it was returned.
+        self._kept: dict[Hashable, tuple[ExpressionWorker, float]] = {}
+        self._closed = False
+
+    @contextlib.contextmanager
+    def lease(self, purpose: Hashable) -> Iterator[ExpressionWorker]:
+        """The worker for a purpose, for no one else until it is returned."""
+        worker = self._take(purpose) or ExpressionWorker()
+        try:
+            yield worker
+        finally:
+            with self._lock:
+                # If there are too many, those kept stay: to make room for this one wouldn't keep any long
+                # enough to be used again when more than that take turns.
+                keep = (
+                    worker.running
+                    and not self._closed
+                    and purpose not in self._kept
+                    and len(self._kept) < MAX_KEPT_WORKERS
+                )
+                if keep:
+                    self._kept[purpose] = (worker, time.monotonic())
+            if not keep:
+                worker.close()
+
+    def _take(self, purpose: Hashable) -> ExpressionWorker | None:
+        with self._lock:
+            worker, _ = self._kept.pop(purpose, (None, None))
+        return worker
+
+    def discard(self, purpose: Hashable) -> None:
+        """End the worker of a purpose that is done."""
+        if worker := self._take(purpose):
+            worker.close()
+
+    def discard_idle(self) -> None:
+        """End the workers that ended or weren't used for ``WORKER_IDLE_SECONDS``."""
+        with self._lock:
+            oldest = time.monotonic() - WORKER_IDLE_SECONDS
+            idle = [p for p, (worker, returned) in self._kept.items() if returned < oldest or not worker.running]
+            workers = [self._kept.pop(purpose)[0] for purpose in idle]
+        for worker in workers:
+            worker.close()
+
+    def close(self) -> None:
+        """End the workers; those still in use end when they are returned."""
+        with self._lock:
+            self._closed = True
+            workers = [worker for worker, _ in self._kept.values()]
+            self._kept.clear()
+        for worker in workers:
+            worker.close()
 
 
 def _error_text(message: Any) -> str:

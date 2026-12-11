@@ -1622,14 +1622,17 @@ class TestSchedulingPasses(BaseLoopTimingTestCase):
             with (
                 patch.object(WorkflowInvoker, "invoke", counting_invoke),
                 patch.object(js_engine.ExpressionWorker, "evaluate", counting_evaluate),
+                # However long a pass takes here.
+                patch.object(js_engine, "WORKER_IDLE_SECONDS", 3600),
                 patch.object(subprocess, "Popen", counting_popen),
             ):
                 summary = self._run(workflow, inputs)
         finally:
             event.remove(self._app.model.engine, "after_cursor_execute", count_statement)
-        # One expression process per pass at most, which ends by itself when the pass does.
-        assert max(each["processes"] for each in passes) == 1
-        assert {process.returncode for process in processes} == {0}
+        # One expression process, which ends by itself when the workflow is scheduled.
+        assert sum(each["processes"] for each in passes) == 1
+        wait_on(lambda: processes[0].poll() is not None or None, "expression process to end", timeout=10)
+        assert processes[0].returncode == 0
         return summary, passes
 
     def _run_samples(self) -> list[Counter]:
@@ -1639,7 +1642,7 @@ class TestSchedulingPasses(BaseLoopTimingTestCase):
         assert len(self._jobs(summary.history_id, "expression_add_int")) == sum(1 + i % 4 for i in range(self.SAMPLES))
         return passes
 
-    def test_expressions_of_a_pass_share_a_process(self):
+    def test_expressions_share_a_process(self):
         passes = self._run_samples()
         assert passes[0]["evaluations"] >= self.SAMPLES
         # One evaluation before each round and one after it.
