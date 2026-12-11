@@ -8,8 +8,9 @@ export async function getDataset(query: string, historyId: string) {
         params: {
             query: {
                 history_id: historyId,
-                q: ["name-contains"],
-                qv: [query],
+                // Deleted and purged datasets can't be picked: leave them out.
+                q: ["name-contains", "deleted", "purged"],
+                qv: [query, "false", "false"],
                 offset: 0,
                 limit: LIMIT,
             },
