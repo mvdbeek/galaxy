@@ -138,6 +138,14 @@ export interface Steps {
     [index: string]: Step;
 }
 
+/**
+ * Whether the step's condition makes its outputs optional. A loop's condition decides when the loop stops, and
+ * skips the step only if it is false before the first iteration, so a loop's outputs count as present.
+ */
+export function outputsAreConditional(step: Step | undefined): boolean {
+    return Boolean(step?.when && !step.loop);
+}
+
 export interface StepInputConnection {
     [index: string]: ConnectionOutputLink | ConnectionOutputLink[] | undefined;
 }

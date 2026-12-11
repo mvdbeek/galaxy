@@ -9,6 +9,7 @@ import {
     type DataOutput,
     type DataStepInput,
     getCombinedStepInputs,
+    outputsAreConditional,
     type ParameterOutput,
     type ParameterStepInput,
     type TerminalSource,
@@ -743,7 +744,7 @@ class BaseOutputTerminal extends Terminal {
     constructor(attr: BaseOutputTerminalArgs) {
         super(attr);
         this.datatypes = attr.datatypes;
-        this.optional = attr.optional || Boolean(this.stores.stepStore.getStep(this.stepId)?.when);
+        this.optional = attr.optional || outputsAreConditional(this.stores.stepStore.getStep(this.stepId));
         this.terminalType = "output";
     }
     getConnectedTerminals(): InputTerminalsAndInvalid[] {
