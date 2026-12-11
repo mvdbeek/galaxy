@@ -146,20 +146,26 @@ export function loopIterationState(
  * The state of a loop step from its newest iteration: that iteration's state, or an error once the loop reached
  * the iteration limit. Undefined for a step that is not a loop, and while iteration 0 has no outcome and the
  * invocation has not ended, as the step's state is then that of an ordinary subworkflow step.
+ *
+ * A loop that is mapped over a collection has an iteration that is the newest for each element. The step has an
+ * error if one of them has, runs until all have ended, and is skipped if all are.
  */
 export function loopStepState(
     iterations: InvocationStepIteration[],
     invocationState: InvocationState,
 ): GraphStepState | undefined {
-    const newest = iterations[iterations.length - 1];
-    if (!newest) {
+    const newest = new Map(iterations.map((iteration) => [iteration.element_index, iteration]));
+    const states = new Set(
+        [...newest.values()].map((each) =>
+            each.loop_outcome === "limit" ? "error" : loopIterationState(each, invocationState),
+        ),
+    );
+    if (states.size === 0 || (states.size === 1 && states.has("new"))) {
         return undefined;
     }
-    if (newest.loop_outcome === "limit") {
-        return "error";
-    }
-    const state = loopIterationState(newest, invocationState);
-    return state === "new" ? undefined : state;
+    const order: GraphStepState[] = ["error", "running", "stopped", "new", "ok", "skipped"];
+    const state = order.find((each) => states.has(each));
+    return state === "new" ? "running" : state;
 }
 
 /** Only one job needs to be in one of these states for the graph step to be in that state */

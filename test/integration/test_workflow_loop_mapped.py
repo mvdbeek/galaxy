@@ -216,9 +216,7 @@ steps:
         assert self._output_collection_values(summary, "o1") == {"a": 7, "b": 5}
 
     def test_step_value_from_differs_between_samples(self):
-        workflow = mapped_loop(
-            when="$(inputs.i1 < 32)", step_in="i1:\n  source: i1\n  valueFrom: $(inputs.i1 * 10)"
-        )
+        workflow = mapped_loop(when="$(inputs.i1 < 32)", step_in="i1:\n  source: i1\n  valueFrom: $(inputs.i1 * 10)")
         summary = self._run(workflow, {"i1": int_list(a=1, b=3)})
         assert self._output_collection_values(summary, "o1") == {"a": 32, "b": 32}
         assert self._identifiers(self._rounds(summary.invocation_id)) == {"a": 22, "b": 2}
@@ -284,9 +282,7 @@ steps:
             outputs="od:\n  outputSource: loop/od",
         )
         files = [{"identifier": identifier, "content": "x\n"} for identifier in ("a", "b")]
-        summary = self._run(
-            workflow, {"i1": int_list(a=1, b=2), "d": {"collection_type": "list", "elements": files}}
-        )
+        summary = self._run(workflow, {"i1": int_list(a=1, b=2), "d": {"collection_type": "list", "elements": files}})
         assert len(self._jobs(summary.history_id, "identifier_single")) == 5
         for job in self._jobs(summary.history_id, "identifier_single"):
             content = self.dataset_populator.get_history_dataset_content(
@@ -650,9 +646,7 @@ steps:
 
 class TestWhatLoopsWaitFor(BaseLoopTimingTestCase):
     def test_samples_do_not_wait_for_each_other(self):
-        summary = self._run(
-            SLOW_LOOP, {"n": int_list(a=1, b=1), "k": int_list(a=1, b=1), "t": int_list(a=0, b=SLOW)}
-        )
+        summary = self._run(SLOW_LOOP, {"n": int_list(a=1, b=1), "k": int_list(a=1, b=1), "t": int_list(a=0, b=SLOW)})
         assert self._output_collection_values(summary, "o1") == {"a": 3, "b": 3}
         assert self._output_collection_values(summary, "after") == {"a": 3, "b": 3}
         slow_jobs = self._jobs(summary.history_id, "cat_data_and_sleep")
@@ -693,7 +687,7 @@ steps:
       a: i1
 """,
             outputs="after:\n  outputSource: after/out_file1",
-            tail=f"""
+            tail="""
 slow:
   tool_id: cat_data_and_sleep
   in:
@@ -726,7 +720,7 @@ after:
         assert all(job.create_time < self._ended(slow_b) for job in self._jobs(summary.history_id, "cat1"))
 
     def test_rounds_do_not_wait_for_jobs_the_loop_does_not_read(self):
-        workflow = f"""
+        workflow = """
 class: GalaxyWorkflow
 inputs:
   i1: int
@@ -819,4 +813,5 @@ steps:
         session = self._app.model.context
         session.expire_all()
         history = session.get(model.History, self._app.security.decode_id(history_id))
+        assert history
         assert not [hda for hda in history.datasets if hda.is_unfilled_loop_output]

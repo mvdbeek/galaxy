@@ -14,11 +14,9 @@ from galaxy.tools.parameters.workflow_utils import NO_REPLACEMENT
 from galaxy.workflow import modules
 from galaxy.workflow.loop import (
     check_feedback,
-    copy_invocation_request,
-    iteration_outputs,
     next_iteration_inputs,
     parse_loop,
-    validate_loop_request,
+    read_inputs,
     validate_workflow_loops,
     WorkflowLoop,
 )
@@ -319,11 +317,11 @@ def test_loop_default_for_dataset_input_refused():
     assert_refused(workflow, "a default for loop input 'i1', a dataset or collection input, is not supported")
 
 
-def test_map_over_loop_step_refused():
-    assert_refused(loop_model(input_type=COLLECTION_INPUT), "mapping over a loop step is not supported")
+def test_map_over_loop_step():
+    validate_workflow_loops(loop_model(input_type=COLLECTION_INPUT), True)
 
 
-def test_map_over_subworkflow_containing_loop_refused():
+def test_map_over_subworkflow_containing_loop():
     workflow = format2_to_model(f"""
 class: GalaxyWorkflow
 inputs:
@@ -335,7 +333,7 @@ steps:
     run:
 {indent(loop_workflow(), " " * 6)}
 """)
-    assert_refused(workflow, "mapping over a subworkflow that contains a loop is not supported")
+    validate_workflow_loops(workflow, True)
 
 
 def nested_loops(depth: int) -> str:
@@ -348,38 +346,6 @@ def nested_loops(depth: int) -> str:
 def test_loop_nesting_depth():
     validate_workflow_loops(format2_to_model(nested_loops(4)), True)
     assert_refused(format2_to_model(nested_loops(5)), "nested at most 4 deep")
-
-
-def test_copy_invocation_request_restarts_inner_loop():
-    workflow = format2_to_model(nested_loops(2))
-    outer_step = workflow.steps[1]
-    assert outer_step.subworkflow
-    inner_step = outer_step.subworkflow.steps[1]
-    template = model.WorkflowInvocation()
-    template.history = model.History()
-    template.workflow = outer_step.subworkflow
-    template.input_parameters = [model.WorkflowRequestInputParameter(name="use_cached_job", value="false", type="meta")]
-    template.step_states = [model.WorkflowRequestStepState(workflow_step=inner_step, value={"a": 1})]
-    for iteration in range(3):
-        inner_invocation = model.WorkflowInvocation()
-        inner_invocation.workflow_id = 7 + iteration
-        template.attach_subworkflow_invocation_for_step(inner_step, inner_invocation).iteration = iteration
-
-    copy = copy_invocation_request(template)
-
-    assert copy.state == model.WorkflowInvocation.states.NEW
-    assert copy.uuid != template.uuid
-    assert copy.history is template.history
-    assert copy.workflow is template.workflow
-    assert [(p.name, p.value, p.type) for p in copy.input_parameters] == [("use_cached_job", "false", "meta")]
-    assert copy.step_states[0].workflow_step is inner_step
-    assert copy.step_states[0].value == {"a": 1}
-    assert copy.step_states[0].value is not template.step_states[0].value
-    # Only the first iteration of the inner loop is copied, so the inner loop starts again.
-    assert [association.iteration for association in copy.subworkflow_invocations] == [0]
-    inner_copy = copy.subworkflow_invocations[0].subworkflow_invocation
-    assert inner_copy is not template.subworkflow_invocations[0].subworkflow_invocation
-    assert inner_copy.state == model.WorkflowInvocation.states.NEW
 
 
 def _list(identifiers: list[str]) -> model.HistoryDatasetCollectionAssociation:
@@ -454,13 +420,27 @@ def test_value_from_without_output_source_gets_null_self():
     assert calls == [None]
 
 
-def test_iteration_outputs_read_recorded_outputs():
-    step, _ = _loop_step()
-    assert step.subworkflow
-    workflow_output = step.subworkflow.steps[2].workflow_outputs[0]
-    iteration = model.WorkflowInvocation()
-    iteration.add_output(workflow_output, workflow_output.workflow_step, {"__class__": "NoReplacement"})
-    assert iteration_outputs(iteration) == {"o1": NO_REPLACEMENT}
+def test_next_iteration_inputs_wait_for_an_output_that_is_not_created_yet():
+    for rule in ("o1", {"outputSource": "o1", "default": 5}):
+        with pytest.raises(modules.DelayedWorkflowEvaluation):
+            _next_inputs(rule, {"i1": 1}, {"o1": modules.STEP_OUTPUT_DELAYED})
+
+
+@pytest.mark.parametrize(
+    "expression,names",
+    [
+        ("$(inputs.a < 5)", {"a"}),
+        ('$(inputs["a"] < inputs.b)', {"a", "b"}),
+        ("$(true)", set()),
+        # What these read can't be told.
+        ("${ var name = 'a'; return inputs[name]; }", {"a", "b", "c"}),
+        ("$(Object.keys(inputs).length)", {"a", "b", "c"}),
+        ("$(inputs.missing)", {"a", "b", "c"}),
+    ],
+)
+def test_expressions_get_only_the_inputs_they_name(expression, names):
+    # Reading a dataset waits for its job: a loop must not wait for one that no expression reads.
+    assert read_inputs(expression, {"a": 1, "b": 2, "c": 3}).keys() == names
 
 
 def _feedback_failure(first: Any, fed_back: Any) -> str:
@@ -497,19 +477,6 @@ def test_fed_back_dataset_must_not_become_a_collection():
 def test_skipped_feedback_is_not_checked():
     step, loop = _loop_step(COLLECTION_BODY)
     check_feedback(step, loop, {"i1": _list(["a"])}, {"i1": NO_REPLACEMENT})
-
-
-def test_run_request_refuses_collection_mapping_over_loop_step():
-    # The connected input expects a list, as does the loop body, so the workflow saves.
-    workflow = loop_model(body=COLLECTION_BODY, input_type=COLLECTION_INPUT)
-    validate_workflow_loops(workflow, True)
-    nested = model.DatasetCollection(collection_type="list:list")
-    model.DatasetCollectionElement(collection=nested, element=_list(["a"]).collection, element_identifier="outer")
-    input_step = workflow.steps[0]
-    with pytest.raises(RequestParameterInvalidException) as exc_info:
-        validate_loop_request(workflow, {input_step.id: model.HistoryDatasetCollectionAssociation(collection=nested)})
-    assert "mapping over a loop step is not supported" in str(exc_info.value)
-    validate_loop_request(workflow, {input_step.id: _list(["a"])})
 
 
 def _body_with_outputs(count: int) -> str:

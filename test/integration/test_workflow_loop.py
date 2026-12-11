@@ -474,7 +474,10 @@ steps:
         # However many iterations, they belong to one subworkflow invocation.
         (body_id,) = {iteration["subworkflow_invocation_id"] for iteration in iterations}
         assert self._loop_step(summary.invocation_id)["subworkflow_invocation_id"] == body_id
-        assert len(self._get("invocations", {"history_id": summary.history_id, "include_nested_invocations": True}).json()) == 2
+        assert (
+            len(self._get("invocations", {"history_id": summary.history_id, "include_nested_invocations": True}).json())
+            == 2
+        )
         # It shows each step once, and its rounds have their own steps.
         assert len(self.workflow_populator.get_invocation(body_id)["steps"]) == 2
         assert [len(loop_round["steps"]) for loop_round in self._rounds(summary.invocation_id)] == [2] * 9

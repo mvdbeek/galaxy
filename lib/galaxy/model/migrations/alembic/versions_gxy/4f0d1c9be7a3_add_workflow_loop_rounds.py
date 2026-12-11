@@ -62,9 +62,7 @@ def upgrade() -> None:
             Column("uuid", UUIDType(), nullable=False),
             Column("create_time", DateTime, nullable=False),
             Column("update_time", DateTime, nullable=False),
-            Column(
-                "workflow_invocation_id", Integer, ForeignKey("workflow_invocation.id"), nullable=False, index=True
-            ),
+            Column("workflow_invocation_id", Integer, ForeignKey("workflow_invocation.id"), nullable=False, index=True),
             Column("parent_round_id", Integer, ForeignKey(f"{round_table}.id"), index=True),
             Column("element_index", Integer, nullable=False),
             Column("element_identifiers", JSONType),

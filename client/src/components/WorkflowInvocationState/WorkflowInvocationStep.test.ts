@@ -21,6 +21,8 @@ import WorkflowInvocationStep from "./WorkflowInvocationStep.vue";
 const localVue = getLocalVue();
 const { server, http } = useServerMock();
 
+const LOOP_ITERATION = { element_index: 0, element_identifiers: null, subworkflow_invocation_id: "child" };
+
 const SELECTORS = {
     SUBWORKFLOW_ALERT: "[data-description='subworkflow alert']",
     LOOP_ITERATIONS: ".workflow-loop-iterations",
@@ -94,17 +96,15 @@ describe("WorkflowInvocationStep", () => {
 
     it("shows the iterations of a loop step in place of the subworkflow alert", async () => {
         const { wrapper } = await mountSubworkflowStep([
-            { iteration: 0, subworkflow_invocation_id: "first-child", loop_outcome: "continue" },
-            { iteration: 1, subworkflow_invocation_id: "newest-child", loop_outcome: "stop" },
+            { ...LOOP_ITERATION, iteration: 0, loop_outcome: "continue" },
+            { ...LOOP_ITERATION, iteration: 1, loop_outcome: "stop" },
         ]);
         expect(wrapper.find(SELECTORS.SUBWORKFLOW_ALERT).exists()).toBe(false);
         expect(wrapper.findAll(SELECTORS.ITERATION)).toHaveLength(2);
     });
 
     describe("polling", () => {
-        const failedLoop: InvocationStepIteration[] = [
-            { iteration: 0, subworkflow_invocation_id: "first-child", loop_outcome: "failed" },
-        ];
+        const failedLoop: InvocationStepIteration[] = [{ ...LOOP_ITERATION, iteration: 0, loop_outcome: "failed" }];
 
         beforeEach(() => {
             vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
@@ -129,9 +129,9 @@ describe("WorkflowInvocationStep", () => {
         });
 
         it("shows how a loop ended and fetches its outputs, when the invocation's end is seen before the step's", async () => {
-            const running = { iteration: 1, subworkflow_invocation_id: "newest-child", loop_outcome: null };
+            const running = { ...LOOP_ITERATION, iteration: 1, loop_outcome: null };
             const { wrapper, invocation, invocationStep, stepFetches } = await mountSubworkflowStep(
-                [{ iteration: 0, subworkflow_invocation_id: "first-child", loop_outcome: "continue" }, running],
+                [{ ...LOOP_ITERATION, iteration: 0, loop_outcome: "continue" }, running],
                 "new",
                 "ready",
             );

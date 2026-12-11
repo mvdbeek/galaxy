@@ -208,8 +208,8 @@ describe("useInvocationGraph — step state", () => {
     });
 });
 
-function iteration(iteration: number, loop_outcome: InvocationStepIteration["loop_outcome"]) {
-    return { iteration, subworkflow_invocation_id: `child-${iteration}`, loop_outcome };
+function iteration(iteration: number, loop_outcome: InvocationStepIteration["loop_outcome"], element_index = 0) {
+    return { iteration, element_index, element_identifiers: null, subworkflow_invocation_id: "child", loop_outcome };
 }
 
 describe("loopIterationState", () => {
@@ -242,6 +242,11 @@ describe("loopStepState", () => {
         [[iteration(0, "continue"), iteration(1, "stop")], "scheduled", "ok"],
         [[iteration(0, "skipped")], "scheduled", "skipped"],
         [[iteration(0, "continue"), iteration(1, "limit")], "failed", "error"],
+        // One loop per element of a collection
+        [[iteration(0, "continue"), iteration(1, null), iteration(0, "stop", 1)], "ready", "running"],
+        [[iteration(0, "stop"), iteration(0, "failed", 1), iteration(0, null, 2)], "ready", "error"],
+        [[iteration(0, "skipped"), iteration(0, "stop", 1)], "scheduled", "ok"],
+        [[iteration(0, "stop"), iteration(0, null, 1)], "ready", "running"],
     ])("of iterations %j in a %s invocation is %s", (iterations, invocationState, state) => {
         expect(loopStepState(iterations, invocationState)).toBe(state);
     });

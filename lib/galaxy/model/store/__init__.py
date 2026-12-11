@@ -1538,7 +1538,7 @@ class ModelImportStore(metaclass=abc.ABCMeta):
         rounds: dict[str, model.WorkflowInvocationLoopRound] = {}
         parents: list[tuple[model.WorkflowInvocationLoopRound, str]] = []
         for invocation_attrs in invocations_attrs:
-            invocation = object_import_tracker.invocations_by_key.get(invocation_attrs.get(self.object_key))
+            invocation = object_import_tracker.invocations_by_key.get(invocation_attrs[self.object_key])
             if invocation is None:
                 continue
             for round_attrs in invocation_attrs.get("loop_rounds", []):

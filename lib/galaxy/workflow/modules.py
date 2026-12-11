@@ -1194,9 +1194,11 @@ class SubWorkflowModule(WorkflowModule):
             # Only the shape of a list of parameter values is needed here. Each sample of the loop
             # waits for its own value where it is read, instead of for all of them.
             all_inputs = [
-                cast(InputDescription, {**input_dict, "input_type": "dataset", "multiple": False})
-                if input_dict["input_type"] == "parameter"
-                else input_dict
+                (
+                    cast(InputDescription, {**input_dict, "input_type": "dataset", "multiple": False})
+                    if input_dict["input_type"] == "parameter"
+                    else input_dict
+                )
                 for input_dict in all_inputs
             ]
         collection_info = self.plan_map_over(progress, step, all_inputs)

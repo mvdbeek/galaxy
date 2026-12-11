@@ -470,11 +470,9 @@ class WorkflowProgress:
         self.outputs: dict[int, Any] = {}
         self.loop_scope = loop_scope
         # The invocation that the monitor scheduled in this pass.
-        self.scheduled_invocation_id: int | None = (
-            parent.scheduled_invocation_id if parent else workflow_invocation.id
-        )
+        self.scheduled_invocation_id: int | None = parent.scheduled_invocation_id if parent else workflow_invocation.id
         # Whether only the parent invocation's step can schedule this invocation, and not the monitor.
-        self.scheduled_by_parent = loop_scope is not None or (parent is not None and parent.scheduled_by_parent)
+        self.scheduled_by_parent: bool = loop_scope is not None or (parent is not None and parent.scheduled_by_parent)
         # Whether the last pass scheduled all steps.
         self.fully_scheduled = False
         self._step_invocations: dict[int, WorkflowInvocationStep] | None = None
@@ -483,7 +481,7 @@ class WorkflowProgress:
         self.untracked_delays: list[str] = []
         self.more_work = False
         self.module_injector = module_injector
-        self.workflow_invocation = workflow_invocation
+        self.workflow_invocation: WorkflowInvocation = workflow_invocation
         self.inputs_by_step_id = inputs_by_step_id
         self.param_map = param_map
         self.jobs_per_scheduling_iteration = jobs_per_scheduling_iteration
@@ -743,7 +741,7 @@ class WorkflowProgress:
             )
         ):
             # As if the tool were mapped over the samples of the loop.
-            replacement.element_identifier = self.loop_scope.element_identifier
+            replacement.element_identifier = self.loop_scope.element_identifier  # type: ignore[attr-defined]
 
         if isinstance(replacement, model.DatasetCollection):
             raise NotImplementedError
@@ -876,6 +874,7 @@ class WorkflowProgress:
         step = invocation_step.workflow_step
         output_value = self._round_values.get(step.id) if self.loop_scope else invocation_step.output_value
         if output_value:
+            assert output_value.workflow_output and output_value.workflow_output.output_name
             outputs[output_value.workflow_output.output_name] = output_value.value
         self.outputs[step.id] = outputs
         if not already_persisted:

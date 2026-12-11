@@ -59,7 +59,6 @@ from galaxy.workflow.loop import (
     parse_loop,
     read_inputs,
 )
-from galaxy.workflow.run_request import workflow_request_to_run_config
 from galaxy.workflow.scheduling_dependencies import (
     DependencyType,
     SchedulingDependency,
@@ -153,12 +152,13 @@ class LoopRun:
         self.body = self.step.subworkflow
         self.loop = parse_loop(self.step.loop)
         self.collection_info = collection_info
-        self.history = progress.workflow_invocation.history
+        loop_invocation: WorkflowInvocation = progress.workflow_invocation
+        self.history = loop_invocation.history
         self.use_cached_job = use_cached_job
         self.invocation: WorkflowInvocation = progress._subworkflow_invocation(self.step)
         # Subworkflow inputs by the name the loop step connects them by.
         self.input_steps: dict[str, WorkflowStep] = {
-            str(body_input["name"]): self.body.step_by_index(body_input["input_subworkflow_step_id"])  # type: ignore[typeddict-item]
+            str(body_input["name"]): self.body.step_by_index(body_input["input_subworkflow_step_id"])
             for body_input in body_inputs
         }
         self.output_labels = {
@@ -454,8 +454,9 @@ class LoopRun:
             all_inputs: dict[str, Any] = {**dict.fromkeys(step_inputs, NO_REPLACEMENT), **inputs}
             read: dict[str | None, Any] = {}
             for name, expression in expressions.items():
-                read.update(read_inputs(expression, all_inputs))
-                read[name] = all_inputs[name] if SELF_REFERENCE.search(expression) else read.get(name)
+                source = str(expression)
+                read.update(read_inputs(source, all_inputs).items())
+                read[name] = all_inputs[name] if SELF_REFERENCE.search(source) else read.get(name)
             replacements, _ = modules.evaluate_step_expressions(self.progress, self.step, read, evaluate_when=False)
             first_round.inputs = {name: _reference(replacements[name], {}, {}) for name in expressions}
         return {
@@ -484,9 +485,7 @@ class LoopRun:
             )
             self.sa_session.flush()
             # Kept for the rest of this pass.
-            self.step_outputs_by_round.setdefault(first_round.id, {})[(self.input_steps[name].id, "output")] = (
-                recorded
-            )
+            self.step_outputs_by_round.setdefault(first_round.id, {})[(self.input_steps[name].id, "output")] = recorded
         return recorded
 
     def _evaluate_value_from(self, expression: str, inputs: dict[str, Any], value: Any) -> Any:
@@ -498,7 +497,7 @@ class LoopRun:
 
     def _evaluate_when(self, inputs: dict[str, Any]) -> bool:
         # The step's value_from was applied once, to the first round's inputs; never on fed-back values.
-        step_state: dict[str | None, Any] = {**read_inputs(str(self.step.when_expression), inputs)}
+        step_state: dict[str | None, Any] = dict(read_inputs(str(self.step.when_expression), inputs).items())
         _, when_value = modules.evaluate_step_expressions(
             self.progress, self.step, step_state, evaluate_value_from=False
         )
@@ -693,7 +692,9 @@ class _LastRoundOutputs:
                     fallback = value
         return fallback
 
-    def _record_datasets(self, label: str, values: list[Any], example: model.HistoryDatasetAssociation):
+    def _record_datasets(
+        self, label: str, values: list[Any], example: model.HistoryDatasetAssociation
+    ) -> tuple[Any, list[bool]]:
         hdas = []
         waiting = []
         for value in values:
@@ -751,15 +752,17 @@ class _LastRoundOutputs:
         run.progress.add_step_outputs(run.invocation_step, {label: output})
         return output, [False] * len(values)
 
-    def _collection(self, label: str, elements: list[Any], element_type: str | None = None):
+    def _collection(
+        self, label: str, elements: list[Any], element_type: str | None = None
+    ) -> model.HistoryDatasetCollectionAssociation:
         assert self.run.collection_info
-        return self.run.history.add_dataset_collection(
-            model.HistoryDatasetCollectionAssociation(
-                collection=mapped_collection(self.run.collection_info.structure, iter(elements), element_type),
-                name=label,
-                visible=output_shown(self.run.step, label),
-            )
+        hdca = model.HistoryDatasetCollectionAssociation(
+            collection=mapped_collection(self.run.collection_info.structure, iter(elements), element_type),
+            name=label,
+            visible=output_shown(self.run.step, label),
         )
+        self.run.history.add_dataset_collection(hdca)
+        return hdca
 
     def _fill(self, label: str, hda: model.HistoryDatasetAssociation, value: Any) -> bool:
         """Give a dataset that was created up front the content of its sample's last round, if that exists."""

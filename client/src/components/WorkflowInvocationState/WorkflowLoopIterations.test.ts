@@ -19,9 +19,18 @@ const SELECTORS = {
 function iterations(...outcomes: InvocationStepIteration["loop_outcome"][]): InvocationStepIteration[] {
     return outcomes.map((loop_outcome, iteration) => ({
         iteration,
-        subworkflow_invocation_id: `child-${iteration}`,
+        element_index: 0,
+        element_identifiers: null,
+        subworkflow_invocation_id: "child",
         loop_outcome,
     }));
+}
+
+/** The iterations of a loop mapped over a list, by element identifier */
+function mappedIterations(samples: Record<string, InvocationStepIteration["loop_outcome"][]>) {
+    return Object.entries(samples).flatMap(([identifier, outcomes], element_index) =>
+        iterations(...outcomes).map((each) => ({ ...each, element_index, element_identifiers: [identifier] })),
+    );
 }
 
 function mountIterations(loopIterations: InvocationStepIteration[], invocationState: InvocationState = "scheduled") {
@@ -104,15 +113,30 @@ describe("WorkflowLoopIterations", () => {
         expect(rowIcons(wrapper)[1]).toEqual({ icon: faCheckCircle.iconName, spin: false });
     });
 
-    it("links each iteration to its subworkflow invocation", () => {
-        const wrapper = mountIterations(iterations("continue", "stop"));
-        const links = wrapper.findAll(`${SELECTORS.ITERATION} a`);
-        expect(links.map((link) => link.attributes("href"))).toEqual([
-            "/workflows/invocations/child-0",
-            "/workflows/invocations/child-1",
-        ]);
-        expect(links.map((link) => link.attributes("aria-label"))).toEqual(["View iteration 0", "View iteration 1"]);
+    it("links to the one invocation of all iterations", () => {
+        const links = mountIterations(iterations("continue", "stop")).findAll("a");
+        expect(links.map((link) => link.attributes("href"))).toEqual(["/workflows/invocations/child"]);
         expect(links[0]!.attributes("target")).toBe("_blank");
+    });
+
+    it("shows how far each element of a mapped-over loop is", () => {
+        const wrapper = mountIterations(
+            mappedIterations({
+                a: ["continue", "stop"],
+                b: ["continue", "continue", null],
+                c: ["skipped"],
+                d: ["continue", "failed"],
+            }),
+            "ready",
+        );
+        expect(summary(wrapper)).toBe("3 of 4 loops ended, one per collection element");
+        expect(rowTexts(wrapper)).toEqual([
+            "a: Loop stopped after 2 iterations",
+            "b: Loop running: iteration 2",
+            "c: Loop did not run: its condition was false",
+            "d: Loop failed in iteration 1",
+        ]);
+        expect(rowIcons(wrapper)[1]).toEqual({ icon: faSpinner.iconName, spin: true });
     });
 
     it("lists only the newest iterations of a long loop until expanded", async () => {
