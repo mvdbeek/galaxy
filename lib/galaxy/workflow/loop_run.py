@@ -109,6 +109,9 @@ class LoopSample:
     when_value: bool | None
     rounds: list[WorkflowInvocationLoopRound] = field(default_factory=list)
     inputs_by_round: dict[int, dict[str, Any]] = field(default_factory=dict)
+    # Whether nothing is left to do. Not read from the rounds each time: every job that is created commits,
+    # after which each round has to be read from the database again.
+    finished: bool = False
 
     @property
     def outcome(self) -> str | None:
@@ -123,9 +126,8 @@ class LoopSample:
     def failed(self) -> bool:
         return self.outcome in FAILED_OUTCOMES
 
-    @property
-    def finished(self) -> bool:
-        return bool(self.rounds) and all(
+    def check_finished(self) -> None:
+        self.finished = bool(self.rounds) and all(
             loop_round.state == (RoundState.FINISHED if loop_round is self.rounds[-1] else RoundState.SCHEDULED)
             for loop_round in self.rounds
         )
@@ -256,6 +258,17 @@ class LoopRun:
         )
         for loop_round in self.sa_session.scalars(statement):
             by_index[loop_round.element_index].rounds.append(loop_round)
+        for sample in samples:
+            sample.check_finished()
+        # The rounds whose outputs tell what comes next: the newest, what it was fed from, and the first.
+        self._read_step_outputs(
+            {
+                loop_round.id
+                for sample in samples
+                if sample.rounds and not sample.finished
+                for loop_round in (sample.rounds[0], *sample.rounds[-2:])
+            }
+        )
         if self.parent_round is None and not any(sample.rounds for sample in samples):
             self._record_invocation_inputs()
         return samples
@@ -527,37 +540,49 @@ class LoopRun:
 
     def _recorded_step_outputs(self, loop_round: WorkflowInvocationLoopRound) -> dict[tuple[int, str], Any]:
         if loop_round.id not in self.step_outputs_by_round:
-            outputs: dict[tuple[int, str], Any] = {}
-            records = self.sa_session.scalars(
-                select(WorkflowInvocationStep)
-                .where(
-                    WorkflowInvocationStep.workflow_invocation_id == self.invocation.id,
-                    WorkflowInvocationStep.loop_round_id == loop_round.id,
-                )
-                .options(
-                    selectinload(WorkflowInvocationStep.output_datasets),
-                    selectinload(WorkflowInvocationStep.output_dataset_collections),
-                )
-            )
-            for record in records:
-                for dataset_output in record.output_datasets:
-                    outputs[(record.workflow_step_id, dataset_output.output_name)] = dataset_output.dataset
-                for collection_output in record.output_dataset_collections:
-                    outputs[(record.workflow_step_id, collection_output.output_name)] = (
-                        collection_output.dataset_collection
-                    )
-            for output_value in self.sa_session.scalars(
-                select(WorkflowInvocationOutputValue).where(
-                    WorkflowInvocationOutputValue.workflow_invocation_id == self.invocation.id,
-                    WorkflowInvocationOutputValue.loop_round_id == loop_round.id,
-                )
-            ):
-                value = output_value.value
-                if isinstance(value, dict) and value.get("__class__") == "NoReplacement":
-                    value = NO_REPLACEMENT
-                outputs[(output_value.workflow_step_id, output_value.workflow_output.output_name)] = value
-            self.step_outputs_by_round[loop_round.id] = outputs
+            self._read_step_outputs([loop_round.id])
         return self.step_outputs_by_round[loop_round.id]
+
+    def _read_step_outputs(self, round_ids: Iterable[int]) -> None:
+        """Read back what the steps of rounds put out, in as many queries for many rounds as for one."""
+        by_round: dict[int, dict[tuple[int, str], Any]] = {round_id: {} for round_id in round_ids}
+        if not by_round:
+            return
+        records = self.sa_session.scalars(
+            select(WorkflowInvocationStep)
+            .where(
+                WorkflowInvocationStep.workflow_invocation_id == self.invocation.id,
+                WorkflowInvocationStep.loop_round_id.in_(by_round),
+            )
+            .options(
+                selectinload(WorkflowInvocationStep.output_datasets).selectinload(
+                    model.WorkflowInvocationStepOutputDatasetAssociation.dataset
+                ),
+                selectinload(WorkflowInvocationStep.output_dataset_collections).selectinload(
+                    model.WorkflowInvocationStepOutputDatasetCollectionAssociation.dataset_collection
+                ),
+            )
+        )
+        for record in records:
+            assert record.loop_round_id
+            outputs = by_round[record.loop_round_id]
+            for dataset_output in record.output_datasets:
+                outputs[(record.workflow_step_id, dataset_output.output_name)] = dataset_output.dataset
+            for collection_output in record.output_dataset_collections:
+                outputs[(record.workflow_step_id, collection_output.output_name)] = collection_output.dataset_collection
+        for output_value in self.sa_session.scalars(
+            select(WorkflowInvocationOutputValue).where(
+                WorkflowInvocationOutputValue.workflow_invocation_id == self.invocation.id,
+                WorkflowInvocationOutputValue.loop_round_id.in_(by_round),
+            )
+        ):
+            value = output_value.value
+            if isinstance(value, dict) and value.get("__class__") == "NoReplacement":
+                value = NO_REPLACEMENT
+            by_round[output_value.loop_round_id][
+                (output_value.workflow_step_id, output_value.workflow_output.output_name)
+            ] = value
+        self.step_outputs_by_round.update(by_round)
 
     def _all_outputs(self, samples: list[LoopSample]) -> dict[str, Any]:
         """Return, for each output, the list of all rounds, once the number of rounds is known."""
@@ -611,6 +636,7 @@ class LoopRun:
         # A round that isn't fully scheduled yet keeps the loop going after its outputs are known.
         if sample.rounds[-1].state == RoundState.SCHEDULED or sample.failed:
             sample.rounds[-1].state = RoundState.FINISHED
+            sample.check_finished()
 
 
 class _LastRoundOutputs:

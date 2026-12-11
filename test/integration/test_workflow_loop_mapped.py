@@ -783,6 +783,112 @@ steps:
         content = self.dataset_populator.get_history_dataset_content(summary.history_id, dataset_id=output)
         assert content.split() == ["x"] * 8
 
+    def test_inner_loop_feeds_the_next_step_and_round_before_it_ends(self):
+        # Each outer round: an inner loop of two slow rounds, then a step on its output that feeds the next round.
+        workflow = """
+class: GalaxyWorkflow
+inputs:
+  n: int
+  d: data
+outputs:
+  od:
+    outputSource: outer/od
+steps:
+  outer:
+    in:
+      n: n
+      d: d
+    when: $(inputs.n < 2)
+    loop:
+      n:
+        valueFrom: $(inputs.n + 1)
+      d: od
+    run:
+      class: GalaxyWorkflow
+      inputs:
+        n: int
+        d: data
+      outputs:
+        od:
+          outputSource: double/out_file1
+      steps:
+        inner:
+          in:
+            i:
+              default: 0
+            d: d
+          when: $(inputs.i < 2)
+          loop:
+            i:
+              valueFrom: $(inputs.i + 1)
+            d: od
+          run:
+            class: GalaxyWorkflow
+            inputs:
+              i: int
+              d: data
+            outputs:
+              od:
+                outputSource: slow/out_file1
+            steps:
+              slow:
+                tool_id: cat_data_and_sleep
+                state:
+                  sleep_time: 4
+                in:
+                  input1: d
+                  queries_0|input2: d
+        double:
+          tool_id: cat
+          in:
+            input1: inner/od
+            queries_0|input2: inner/od
+"""
+        summary = self._run(
+            workflow,
+            {"n": {"value": 0, "type": "raw"}, "d": {"type": "File", "content": "x\n", "file_type": "txt"}},
+        )
+        output = self.workflow_populator.get_invocation(summary.invocation_id)["outputs"]["od"]["id"]
+        content = self.dataset_populator.get_history_dataset_content(summary.history_id, dataset_id=output)
+        assert content.split() == ["x"] * 64
+        slow_jobs = self._jobs(summary.history_id, "cat_data_and_sleep")
+        double_jobs = self._jobs(summary.history_id, "cat")
+        assert (len(slow_jobs), len(double_jobs)) == (4, 2)
+        assert all(job.create_time < self._ended(slow_jobs[0]) for job in [*slow_jobs, *double_jobs])
+
+    def test_body_passing_an_input_on(self):
+        # The loop's output is a copy of the input, which stays as it was.
+        workflow = mapped_loop(
+            when="$(inputs.i1 < 3)",
+            body="""
+class: GalaxyWorkflow
+inputs:
+  i1: int
+  d: data
+outputs:
+  o1:
+    outputSource: add/sum
+  od:
+    outputSource: d
+steps:
+  add:
+    tool_id: expression_add_int
+    in:
+      a: i1
+""",
+            inputs="d: data",
+            step_in="i1: i1\nd: d",
+            outputs="od:\n  outputSource: loop/od",
+        )
+        summary = self._run(
+            workflow, {"i1": int_list(a=1, b=2), "d": {"type": "File", "content": "x\n", "file_type": "txt"}}
+        )
+        assert self._output_collection_values(summary, "od") == {"a": "x", "b": "x"}
+        invocation = self.workflow_populator.get_invocation(summary.invocation_id)
+        input_id = next(each["id"] for each in invocation["inputs"].values() if each["label"] == "d")
+        dataset = self.dataset_populator.get_history_dataset_details(summary.history_id, dataset_id=input_id)
+        assert dataset["visible"] and not dataset["deleted"]
+
     def test_cancel(self):
         history_id = self.dataset_populator.new_history()
         summary = self.workflow_populator.run_workflow(
