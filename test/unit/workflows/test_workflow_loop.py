@@ -350,6 +350,7 @@ def test_loop_nesting_depth():
 
 def _list(identifiers: list[str]) -> model.HistoryDatasetCollectionAssociation:
     collection = model.DatasetCollection(collection_type="list")
+    collection.mark_as_populated()
     for identifier in identifiers:
         hda = model.HistoryDatasetAssociation(create_dataset=True, flush=False)
         model.DatasetCollectionElement(collection=collection, element=hda, element_identifier=identifier)
@@ -458,6 +459,23 @@ def test_fed_back_collection_keeps_identifiers_and_order():
     assert _feedback_failure(_list(["a", "b"]), _list(["b", "a"])) == message
     assert _feedback_failure(_list(["a", "b"]), _list(["a", "c"])) == message
     assert _feedback_failure(_list(["a", "b"]), _list(["a"])) == message
+
+
+def test_fed_back_collection_is_compared_once_it_has_elements(monkeypatch):
+    step, loop = _loop_step(COLLECTION_BODY)
+    discovered = model.HistoryDatasetCollectionAssociation(
+        id=1, collection=model.DatasetCollection(id=1, collection_type="list", populated=False)
+    )
+    monkeypatch.setattr(model.HistoryDatasetCollectionAssociation, "waiting_for_elements", True)
+    with pytest.raises(modules.DelayedWorkflowEvaluation) as delayed:
+        check_feedback(step, loop, {"i1": _list(["a"])}, {"i1": discovered})
+    assert [dependency.id for dependency in delayed.value.dependencies] == [1]
+    # Its job failed.
+    monkeypatch.setattr(model.HistoryDatasetCollectionAssociation, "waiting_for_elements", False)
+    monkeypatch.setattr(model.DatasetCollection, "expire_populated_state", lambda self: None)
+    with pytest.raises(modules.FailWorkflowEvaluation) as failed:
+        check_feedback(step, loop, {"i1": _list(["a"])}, {"i1": discovered})
+    assert failed.value.why.reason == FailureReason.collection_failed
 
 
 def test_fed_back_collection_must_stay_a_collection():
@@ -582,6 +600,36 @@ def test_first_non_null_picks_the_first_value_that_is_not_null(tmp_path):
     skipped = expression_json_hda(tmp_path / "skipped.json", "null")
     assert _picked("first_non_null", {"o1": skipped, "o2": 8}) == 8
     assert _picked("first_non_null", {"o1": 5, "o2": 8}) == 5
+
+
+def _pending(extension: str = "expression.json", job_id: int | None = 1) -> model.HistoryDatasetAssociation:
+    """A dataset that a job is still to write, or without ``job_id`` one that a loop inside is still to fill in."""
+    hda = model.HistoryDatasetAssociation(extension=extension, create_dataset=True, flush=False)
+    hda.id = 1
+    assert hda.dataset
+    hda.dataset.state = model.Dataset.states.NEW
+    hda.dataset.job_id = job_id
+    return hda
+
+
+@pytest.mark.parametrize("pending", [_pending(), _pending("txt", job_id=None)])
+def test_pending_dataset_may_turn_out_to_be_null(pending):
+    for rule in ({"outputSource": "o1", "default": 5}, {"outputSource": ["o1"], "pickValue": "first_non_null"}):
+        with pytest.raises(modules.DelayedWorkflowEvaluation) as exc_info:
+            _next_inputs(rule, {"i1": 1}, {"o1": pending})
+        assert [dependency.id for dependency in exc_info.value.dependencies] == [pending.id]
+
+
+def test_pending_datasets_that_are_not_read():
+    # Nothing asks whether it is null, it can't be, or a value before it is picked.
+    assert _next_inputs("o1", {"i1": 1}, {"o1": (pending := _pending())})["i1"] is pending
+    assert (
+        _next_inputs({"outputSource": "o1", "default": 5}, {"i1": 1}, {"o1": (file := _pending("txt"))})["i1"] is file
+    )
+    assert _picked("first_non_null", {"o1": 5, "o2": pending}) == 5
+    assert _picked("first_non_null", {"o1": 5, "o2": modules.STEP_OUTPUT_DELAYED}) == 5
+    with pytest.raises(modules.DelayedWorkflowEvaluation):
+        _picked("the_only_non_null", {"o1": 5, "o2": pending})
 
 
 def test_the_only_non_null_needs_exactly_one_value():

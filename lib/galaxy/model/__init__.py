@@ -10598,9 +10598,20 @@ class WorkflowInvocation(Base, UsesCreateAndUpdateTime, Dictifiable, Serializabl
     def scheduled_by_parent(self) -> bool:
         """Whether this is a subworkflow invocation that only its parent schedules, and never the monitor.
 
-        The body of a loop runs round by round, which only the loop step can do.
+        The body of a loop runs round by round, which only the loop step can do. A subworkflow whose step has not
+        been reached yet has no scheduler either, but no handler too.
         """
-        return self.scheduler is None
+        return self.scheduler is None and self.handler is not None
+
+    @property
+    def parent_invocation(self) -> Optional["WorkflowInvocation"]:
+        """The invocation that this is a subworkflow invocation of."""
+        association = WorkflowInvocationToSubworkflowInvocationAssociation
+        return required_object_session(self).scalar(
+            select(WorkflowInvocation)
+            .join(association, association.workflow_invocation_id == WorkflowInvocation.id)
+            .where(association.subworkflow_invocation_id == self.id)
+        )
 
     @property
     def current_steps(self) -> list["WorkflowInvocationStep"]:
@@ -10760,15 +10771,7 @@ class WorkflowInvocation(Base, UsesCreateAndUpdateTime, Dictifiable, Serializabl
     def _abandon_loop_outputs(self, state: "DatasetState", info: str) -> None:
         """End the wait for loop outputs that were created up front and will not be filled in anymore."""
         for step in self.steps:
-            if step.workflow_step.loop is None or step.state == WorkflowInvocationStep.states.SCHEDULED:
-                continue
-            hdas = [assoc.dataset for assoc in step.output_datasets]
-            for collection_assoc in step.output_dataset_collections:
-                hdas.extend(collection_assoc.dataset_collection.dataset_instances)
-            for hda in hdas:
-                if hda.is_unfilled_loop_output:
-                    hda.state = state
-                    hda.info = info
+            step.abandon_loop_outputs(state, info)
 
     @staticmethod
     def _delete_jobs(sa_session: Session, condition: ColumnElement[bool]) -> None:
@@ -10799,10 +10802,16 @@ class WorkflowInvocation(Base, UsesCreateAndUpdateTime, Dictifiable, Serializabl
 
     def fail(self):
         self.state = WorkflowInvocation.states.FAILED
+        self.fail_loops()
+
+    def fail_loops(self) -> None:
+        """End the loops of a failed invocation, which are not scheduled any further."""
         for association in self.subworkflow_invocations:
             child = association.subworkflow_invocation
-            if child.scheduled_by_parent and child.state in (*self.non_terminal_states, self.states.SCHEDULED):
-                child.fail()
+            if child.scheduled_by_parent:
+                if child.state in self.non_terminal_states:
+                    child.state = WorkflowInvocation.states.FAILED
+                child.fail_loops()
         # Jobs that wait for these would otherwise wait forever.
         self._abandon_loop_outputs(Dataset.states.ERROR, "The workflow failed before the loop ended.")
 
@@ -11746,6 +11755,18 @@ class WorkflowInvocationStep(Base, Dictifiable, Serializable):
                 for loop_round in self.loop_step_rounds()
             ]
         return rval
+
+    def abandon_loop_outputs(self, state: "DatasetState", info: str) -> None:
+        """End the wait for outputs of a loop step that were created up front and will not be filled in anymore."""
+        if self.workflow_step.loop is None or self.state == self.states.SCHEDULED:
+            return
+        hdas = [assoc.dataset for assoc in self.output_datasets]
+        for collection_assoc in self.output_dataset_collections:
+            hdas.extend(collection_assoc.dataset_collection.dataset_instances)
+        for hda in hdas:
+            if hda.is_unfilled_loop_output:
+                hda.state = state
+                hda.info = info
 
     def loop_step_rounds(self) -> list["WorkflowInvocationLoopRound"]:
         """The rounds that this record of a loop step ran, by sample and number."""

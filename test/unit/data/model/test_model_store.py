@@ -615,6 +615,55 @@ def test_import_export_invocation_loop_rounds(tmp_path, archive_has_rounds):
         assert child.loop_rounds == []
 
 
+def test_import_export_invocation_of_an_inner_loop(tmp_path):
+    """The archive of an inner loop's body lacks the rounds of the loop around it, which tell its own apart."""
+    app = _mock_app()
+    sa_session = app.model.context
+    outer_child = _setup_invocation_with_loop_rounds(app).subworkflow_invocations[0].subworkflow_invocation
+    outer_rounds = [loop_round for loop_round in outer_child.loop_rounds if loop_round.parent_round is None]
+    body_step = model.WorkflowStep()
+    body_step.order_index = 0
+    body_step.type = "tool"
+    body_step.tool_id = "cat1"
+    workflow = _workflow_from_steps(outer_child.history.user, [body_step])
+    inner_child = _invocation_for_workflow(outer_child.history.user, workflow)
+    inner_child.history = outer_child.history
+    inner_child.state = "scheduled"
+    for parent_round in outer_rounds[:2]:
+        for element_index, iteration in [(0, 0), (0, 1), (1, 0)]:
+            inner_step = model.WorkflowInvocationStep()
+            inner_step.workflow_step = body_step
+            inner_step.loop_round = model.WorkflowInvocationLoopRound(
+                uuid=uuid4(),
+                workflow_invocation=inner_child,
+                parent_round=parent_round,
+                element_index=element_index,
+                iteration=iteration,
+                state="finished",
+                loop_outcome="stop",
+            )
+            inner_child.steps.append(inner_step)
+    app.add_and_commit(inner_child)
+    with store.DirectoryModelExportStore(tmp_path, app=app) as export_store:
+        export_store.export_workflow_invocation(inner_child)
+
+    h2 = model.History(user=inner_child.history.user)
+    sa_session.add(h2)
+    app.commit()
+    import_model_store = store.get_import_model_store_for_directory(
+        tmp_path, app=app, user=inner_child.history.user, import_options=store.ImportOptions()
+    )
+    import_model_store.perform_import(history=h2)
+    app.commit()
+
+    imported = sa_session.scalars(
+        select(model.WorkflowInvocation).where(model.WorkflowInvocation.history_id == h2.id)
+    ).one()
+    rounds = [step.loop_round for step in sorted(imported.steps, key=lambda step: step.id)]
+    assert [(each.element_index, each.iteration) for each in rounds] == [(0, 0), (0, 1), (1, 0), (2, 0), (2, 1), (3, 0)]
+    assert not any(each.parent_round for each in rounds)
+
+
 def validate_crate_metadata(as_dict):
     assert as_dict["@context"] == "https://w3id.org/ro/crate/1.1/context"
 

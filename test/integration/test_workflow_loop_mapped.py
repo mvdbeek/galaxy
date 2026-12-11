@@ -15,6 +15,7 @@ import yaml
 from sqlalchemy import select
 
 from galaxy import model
+from galaxy.workflow.run import WorkflowInvoker
 from galaxy_test.base.populators import (
     RunJobsSummary,
     wait_on,
@@ -160,6 +161,20 @@ class BaseLoopTimingTestCase(BaseWorkflowLoopIntegrationTestCase):
     def _ended(self, job: model.Job) -> datetime:
         return next(history.create_time for history in job.state_history if history.state in ("ok", "error"))
 
+    def _unfilled_outputs(self, history_id: str) -> list[model.HistoryDatasetAssociation]:
+        session = self._app.model.context
+        session.expire_all()
+        history = session.get(model.History, self._app.security.decode_id(history_id))
+        assert history
+        return [hda for hda in history.datasets if hda.is_unfilled_loop_output]
+
+    def _wait_for_state(self, invocation_id: str, state: str) -> None:
+        wait_on(
+            lambda: True if self.workflow_populator.get_invocation(invocation_id)["state"] == state else None,
+            f"{state} invocation",
+            timeout=60,
+        )
+
     def _identifiers(self, rounds: list[dict[str, Any]]) -> dict[str, int]:
         """How many rounds each sample ran."""
         return dict(Counter(":".join(loop_round["element_identifiers"] or []) for loop_round in rounds))
@@ -289,6 +304,95 @@ steps:
                 summary.history_id, dataset_id=self._app.security.encode_id(job.output_datasets[0].dataset.id)
             )
             assert content.startswith(("identifier a\n", "identifier b\n")), content
+
+    def test_tools_in_subworkflows_see_the_sample(self):
+        # As when mapped over: an input that all samples share has no identifier, anywhere in the body.
+        body = """
+class: GalaxyWorkflow
+inputs:
+  i1: int
+  shared: data
+  own: data
+outputs:
+  o1:
+    outputSource: add/sum
+steps:
+  add:
+    tool_id: expression_add_int
+    in:
+      a: i1
+  sub:
+    in:
+      shared: shared
+      own: own
+    run:
+      class: GalaxyWorkflow
+      inputs:
+        shared: data
+        own: data
+      outputs: {}
+      steps:
+        shared_name:
+          tool_id: identifier_single
+          in:
+            input1: shared
+        own_name:
+          tool_id: identifier_single
+          in:
+            input1: own
+        next_name:
+          tool_id: identifier_single
+          in:
+            input1: shared_name/output1
+"""
+        workflow = mapped_loop(
+            when="$(inputs.i1 < 2)",
+            body=body,
+            inputs="shared: data\nlist:\n  type: collection\n  collection_type: list",
+            step_in="i1: i1\nshared: shared\nown: list",
+            tail="top_name:\n  tool_id: identifier_single\n  in:\n    input1: shared",
+        )
+        files = [{"identifier": identifier, "content": "x\n"} for identifier in ("a", "b")]
+        summary = self._run(
+            workflow,
+            {
+                "i1": int_list(a=1, b=1),
+                "shared": {"type": "File", "content": "x\n", "name": "everyone"},
+                "list": {"collection_type": "list", "elements": files},
+            },
+        )
+        seen: dict[str, list[str]] = {}
+        for job in self._jobs(summary.history_id, "identifier_single"):
+            content = self.dataset_populator.get_history_dataset_content(
+                summary.history_id, dataset_id=self._app.security.encode_id(job.output_datasets[0].dataset.id)
+            )
+            assert job.workflow_invocation_step
+            label = str(job.workflow_invocation_step.workflow_step.label)
+            seen.setdefault(label, []).append(content.split("\n")[0])
+        assert {label: sorted(names) for label, names in seen.items()} == {
+            "shared_name": ["identifier everyone"] * 2,
+            "own_name": ["identifier a", "identifier b"],
+            "next_name": ["identifier a", "identifier b"],
+            "top_name": ["identifier everyone"],
+        }
+
+    def test_no_samples_with_a_subworkflow_in_the_body(self):
+        body = f"""
+class: GalaxyWorkflow
+inputs:
+  i1: int
+outputs:
+  o1:
+    outputSource: sub/o1
+steps:
+  sub:
+    in:
+      i1: i1
+    run:
+{indent(ADD_ONE_BODY, " " * 6)}
+"""
+        summary = self._run(mapped_loop(body=body), {"i1": {"collection_type": "list", "elements": []}})
+        self._wait_for_state(summary.invocation_id, "completed")
 
     def test_samples_that_are_lists(self):
         body = """
@@ -622,6 +726,136 @@ steps:
         assert invocation["state"] in ("scheduled", "completed"), invocation
         assert [message["reason"] for message in invocation["messages"]] == ["expression_evaluation_failed"]
 
+    def _assert_ends(self, summary: RunJobsSummary, after: list[str]) -> None:
+        """What comes after the loop doesn't wait forever for the samples that failed."""
+        self._wait_for_state(summary.invocation_id, "completed")
+        assert not self._unfilled_outputs(summary.history_id)
+        assert sorted(job.state for job in self._jobs(summary.history_id, "cat1")) == after
+
+    def test_inner_loop_of_one_sample(self):
+        # The test of b's inner loop fails after its first round, when the step after it is queued already.
+        body = f"""
+class: GalaxyWorkflow
+inputs:
+  i1: int
+  n: int
+outputs:
+  o1:
+    outputSource: after/out_file1
+steps:
+  inner:
+    in:
+      i1: i1
+    when: '${{ if (inputs.i1 == 101) {{ throw new Error("failed"); }} return inputs.i1 % 100 < 3; }}'
+    loop:
+      i1: o1
+    run:
+{indent(ADD_ONE_BODY, " " * 6)}
+  after:
+    tool_id: cat1
+    in:
+      input1: inner/o1
+"""
+        workflow = mapped_loop(
+            when="$(inputs.n < 1)",
+            body=body,
+            loop="n:\n  valueFrom: $(inputs.n + 1)",
+            inputs="n: int",
+            step_in="i1: i1\nn: n",
+        )
+        summary = self._run(
+            workflow,
+            {"i1": int_list(a=1, b=100), "n": {"value": 0, "type": "raw"}},
+            assert_ok=False,
+            wait=False,
+        )
+        self._assert_ends(summary, ["ok", "paused"])
+
+    def test_sample_failing_while_its_inner_loop_runs(self):
+        # In b, a step of the body fails while the inner loop waits for the slow job of its first round.
+        body = f"""
+class: GalaxyWorkflow
+inputs:
+  n: data
+  p: data
+  go: int
+outputs:
+  o1:
+    outputSource: after/out_file1
+steps:
+  inner:
+    in:
+      n: n
+      k:
+        default: 1
+      t:
+        default: {SLOW}
+    when: $(inputs.k < 3)
+    loop:
+      n: o1
+      k: o1
+    run:
+{indent(SLOW_ADD_ONE_BODY, " " * 6)}
+  parse:
+    tool_id: param_value_from_file
+    state:
+      param_type: boolean
+    in:
+      input1: p
+  add:
+    tool_id: expression_add_int
+    in:
+      a: go
+      test: parse/boolean_param
+    when: $(inputs.test)
+  after:
+    tool_id: cat1
+    in:
+      input1: inner/o1
+"""
+        lists = (
+            "n:\n  type: collection\n  collection_type: list\np:\n  type: collection\n  collection_type: list\ngo: int"
+        )
+        workflow = mapped_loop(
+            when="$(inputs.go < 1)",
+            body=body,
+            loop="go:\n  valueFrom: $(inputs.go + 1)",
+            inputs=lists,
+            step_in="n: n\np: p\ngo: go",
+        )
+        flags = [{"identifier": name, "content": value} for name, value in (("a", "true"), ("b", "no boolean"))]
+        summary = self._run(
+            workflow,
+            {
+                "i1": int_list(a=1),
+                "n": int_list(a=1, b=1),
+                "p": {"collection_type": "list", "elements": flags},
+                "go": {"value": 0, "type": "raw"},
+            },
+            assert_ok=False,
+            wait=False,
+        )
+        # The inner loop's output for b, and so the step after it, did not exist yet.
+        self._assert_ends(summary, ["ok"])
+
+    def test_too_long_in_scheduling(self):
+        summary = self._run(
+            SLOW_LOOP,
+            {"n": int_list(a=1, b=1), "k": int_list(a=1, b=1), "t": int_list(a=0, b=SLOW)},
+            assert_ok=False,
+            wait=False,
+        )
+        wait_on(lambda: self._jobs(summary.history_id, "cat_list") or None, "step after the loop", timeout=60)
+        with patch.object(self._app.config, "maximum_workflow_invocation_duration", 1):
+            self._wait_for_state(summary.invocation_id, "failed")
+        body_id = self._loop_step(summary.invocation_id)["subworkflow_invocation_id"]
+        assert self.workflow_populator.get_invocation(body_id)["state"] == "failed"
+        assert not self._unfilled_outputs(summary.history_id)
+        # The step after the loop takes all samples, and b has no output.
+        wait_on(
+            lambda: self._jobs(summary.history_id, "cat_list")[0].state == "paused" or None, "paused job", timeout=30
+        )
+
     def test_round_limit_of_one_sample(self):
         with patch.object(self._app.config, "workflow_loop_max_iterations", 3):
             summary = self._run_with_a_failing_sample("$(inputs.i1 < 5)", {"a": 1, "b": 3})
@@ -916,8 +1150,324 @@ steps:
         assert "deleted" in wait_on(all_settled, "cancelled jobs", timeout=60)
         body_id = self._loop_step(summary.invocation_id)["subworkflow_invocation_id"]
         assert self.workflow_populator.get_invocation(body_id)["state"] == "cancelled"
+        assert not self._unfilled_outputs(history_id)
+
+    def test_cancel_body_after_the_loop(self):
+        # Jobs that make no output of the loop still run. The second body is the one of a subworkflow in the loop's.
+        slow = """
+slow:
+  tool_id: cat_data_and_sleep
+  state:
+    sleep_time: 60
+  in:
+    input1: d
+"""
+        body = f"""
+class: GalaxyWorkflow
+inputs:
+  i1: int
+  d: data
+outputs:
+  o1:
+    outputSource: add/sum
+steps:
+  add:
+    tool_id: expression_add_int
+    in:
+      a: i1
+{indent(slow, "  ")}
+  sub:
+    in:
+      d: d
+    run:
+      class: GalaxyWorkflow
+      inputs:
+        d: data
+      outputs: {{}}
+      steps:
+{indent(slow, " " * 8)}
+"""
+        workflow = mapped_loop(when="$(inputs.i1 < 2)", body=body, inputs="d: data", step_in="i1: i1\nd: d")
+        summary = self._run(
+            workflow, {"i1": int_list(a=1), "d": {"type": "File", "content": "x\n"}}, assert_ok=False, wait=False
+        )
+        self._wait_for_state(summary.invocation_id, "scheduled")
+        body_id = self._loop_step(summary.invocation_id)["subworkflow_invocation_id"]
+        sub_id = self._loop_step(body_id, "sub")["subworkflow_invocation_id"]
+        jobs = {}
+        for job in self._jobs(summary.history_id, "cat_data_and_sleep"):
+            assert job.workflow_invocation_step
+            jobs[job.workflow_invocation_step.workflow_invocation_id] = job.id
+        for invocation_id in (sub_id, body_id):
+            job_id = jobs.pop(self._app.security.decode_id(invocation_id))
+            self.workflow_populator.cancel_invocation(invocation_id)
+            self._wait_for_state(invocation_id, "cancelled")
+
+            def states(job_id=job_id):
+                slow_jobs = {job.id: job.state for job in self._jobs(summary.history_id, "cat_data_and_sleep")}
+                return slow_jobs if slow_jobs[job_id] == "deleted" else None
+
+            others = wait_on(states, "deleted job", timeout=30)
+            assert all(others[other] not in ("deleted", "deleting") for other in jobs.values())
+
+    def test_cancel_subworkflow_in_the_body(self):
+        # While the loop still runs, this cancels all of it, as cancelling the loop's body does.
+        body = f"""
+class: GalaxyWorkflow
+inputs:
+  n: data
+  k: int
+  t: int
+outputs:
+  o1:
+    outputSource: sub/o1
+steps:
+  sub:
+    in:
+      n: n
+      k: k
+      t: t
+    run:
+{indent(SLOW_ADD_ONE_BODY, " " * 6)}
+"""
+        workflow = SLOW_LOOP.replace(indent(SLOW_ADD_ONE_BODY, " " * 6), indent(body, " " * 6))
+        summary = self._run(
+            workflow,
+            {"n": int_list(a=1), "k": int_list(a=1), "t": int_list(a=60)},
+            assert_ok=False,
+            wait=False,
+        )
+        wait_on(lambda: self._jobs(summary.history_id, "cat_data_and_sleep") or None, "job in the loop", timeout=60)
+        body_id = self._loop_step(summary.invocation_id)["subworkflow_invocation_id"]
+        sub_id = self._loop_step(body_id, "sub")["subworkflow_invocation_id"]
+        self.workflow_populator.cancel_invocation(sub_id)
+        for invocation_id in (sub_id, summary.invocation_id, body_id):
+            self._wait_for_state(invocation_id, "cancelled")
+        assert not self._unfilled_outputs(summary.history_id)
+
+    def test_list_output_next_to_a_slow_dataset(self):
+        # The lists exist at once, the datasets only after their jobs: several passes read the recorded lists back.
+        body = """
+class: GalaxyWorkflow
+inputs:
+  i1: int
+  d: data
+  c:
+    type: collection
+    collection_type: list
+outputs:
+  o1:
+    outputSource: add/sum
+  oc:
+    outputSource: cat/out_file1
+  od:
+    outputSource: slow/out_file1
+steps:
+  add:
+    tool_id: expression_add_int
+    in:
+      a: i1
+  cat:
+    tool_id: cat1
+    in:
+      input1: c
+  slow:
+    tool_id: cat_data_and_sleep
+    state:
+      sleep_time: 8
+    in:
+      input1: d
+"""
+        workflow = mapped_loop(
+            when="$(inputs.i1 < 3)",
+            body=body,
+            inputs="d: data\nc:\n  type: collection\n  collection_type: list",
+            step_in="i1: i1\nd: d\nc: c",
+            outputs="oc:\n  outputSource: loop/oc\nod:\n  outputSource: loop/od",
+        )
+        files = [{"identifier": name, "content": name} for name in ("x", "y", "z")]
+        summary = self._run(
+            workflow,
+            {
+                "i1": int_list(a=1, b=2),
+                "d": {"type": "File", "content": "d\n"},
+                "c": {"collection_type": "list", "elements": files},
+            },
+        )
+        assert self._output_collection_values(summary, "od") == {"a": "d", "b": "d"}
+        invocation = self.workflow_populator.get_invocation(summary.invocation_id)
+        lists = self.dataset_populator.get_history_collection_details(
+            summary.history_id, content_id=invocation["output_collections"]["oc"]["id"]
+        )
+        assert lists["collection_type"] == "list:list"
+        assert [
+            (outer["element_identifier"], [inner["element_identifier"] for inner in outer["object"]["elements"]])
+            for outer in lists["elements"]
+        ] == [("a", ["x", "y", "z"]), ("b", ["x", "y", "z"])]
+
+    def test_last_round_ends_before_the_first(self):
+        # The loop goes on after its outputs are known: the first round has a step that waits for a slow job.
+        workflow = """
+class: GalaxyWorkflow
+inputs:
+  n: int
+  t: int
+  p: int
+  d: data
+  c:
+    type: collection
+    collection_type: list
+outputs:
+  oc:
+    outputSource: loop/oc
+  op:
+    outputSource: loop/op
+  od:
+    outputSource: loop/od
+steps:
+  loop:
+    in:
+      n: n
+      t: t
+      p: p
+      d: d
+      c: c
+    when: $(inputs.n < 2)
+    loop:
+      n:
+        valueFrom: $(inputs.n + 1)
+      t:
+        valueFrom: $(0)
+    run:
+      class: GalaxyWorkflow
+      inputs:
+        n: int
+        t: int
+        p: int
+        d: data
+        c:
+          type: collection
+          collection_type: list
+      outputs:
+        oc:
+          outputSource: cat/out_file1
+        op:
+          outputSource: p
+        od:
+          outputSource: add/sum
+      steps:
+        cat:
+          tool_id: cat1
+          in:
+            input1: c
+        slow:
+          tool_id: cat_data_and_sleep
+          in:
+            input1: d
+            sleep_time: t
+        parse:
+          tool_id: param_value_from_file
+          state:
+            param_type: integer
+          in:
+            input1: slow/out_file1
+        add:
+          tool_id: expression_add_int
+          in:
+            a: parse/integer_param
+"""
+        files = [{"identifier": name, "content": name} for name in ("x", "y")]
+        summary = self._run(
+            workflow,
+            {
+                "n": {"value": 0, "type": "raw"},
+                "t": {"value": SLOW, "type": "raw"},
+                "p": {"value": 7, "type": "raw"},
+                "d": {"type": "File", "content": "1\n", "file_type": "txt"},
+                "c": {"collection_type": "list", "elements": files},
+            },
+        )
+        first, last = self._jobs(summary.history_id, "expression_add_int")[::-1]
+        assert first.create_time > self._ended(last)
+        assert self._output_collection_values(summary, "oc") == {"x": "x", "y": "y"}
+        assert self._output_value(summary, "od") == 2
         session = self._app.model.context
-        session.expire_all()
-        history = session.get(model.History, self._app.security.decode_id(history_id))
-        assert history
-        assert not [hda for hda in history.datasets if hda.is_unfilled_loop_output]
+        invocation = session.get(model.WorkflowInvocation, self._app.security.decode_id(summary.invocation_id))
+        assert invocation
+        # Each recorded once, whatever the number of passes.
+        assert [(each.workflow_output.label, each.value) for each in invocation.output_values] == [("op", 7)]
+        assert [each.workflow_output.label for each in invocation.output_dataset_collections] == ["oc"]
+
+    def test_jobs_per_scheduling_pass(self):
+        # All rounds start at once; when the dataset they read is there, each has two more jobs to queue.
+        workflow = """
+class: GalaxyWorkflow
+inputs:
+  n: int
+  d: data
+outputs:
+  od:
+    outputSource: loop/od
+steps:
+  loop:
+    in:
+      n: n
+      d: d
+    when: $(inputs.n < 4)
+    loop:
+      n:
+        valueFrom: $(inputs.n + 1)
+    run:
+      class: GalaxyWorkflow
+      inputs:
+        n: int
+        d: data
+      outputs:
+        od:
+          outputSource: second/sum
+      steps:
+        slow:
+          tool_id: cat_data_and_sleep
+          state:
+            sleep_time: 5
+          in:
+            input1: d
+        parse:
+          tool_id: param_value_from_file
+          state:
+            param_type: integer
+          in:
+            input1: slow/out_file1
+        first:
+          tool_id: expression_add_int
+          in:
+            a: parse/integer_param
+        second:
+          tool_id: expression_add_int
+          in:
+            a: parse/integer_param
+"""
+        created: list[int] = []
+        invoke = WorkflowInvoker.invoke
+
+        def counting_invoke(invoker: WorkflowInvoker):
+            outputs = invoke(invoker)
+            if invoker.progress.loop_scope is None:
+                created.append(invoker.progress.jobs_scheduled_this_iteration)
+            return outputs
+
+        with (
+            patch.object(self._app.config, "maximum_workflow_jobs_per_scheduling_iteration", 1),
+            patch.object(WorkflowInvoker, "invoke", counting_invoke),
+        ):
+            summary = self._run(
+                workflow,
+                {
+                    "n": {"value": 0, "type": "raw"},
+                    "d": {"type": "File", "content": "1\n", "file_type": "txt"},
+                },
+            )
+        assert self._output_value(summary, "od") == 2
+        # Only a step counts its jobs, so a pass that creates any creates those of one step.
+        assert sum(created) == 16
+        assert max(created) == 1, created

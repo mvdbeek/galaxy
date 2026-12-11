@@ -69,6 +69,7 @@ from galaxy.schema.invocation import (
     CancelReason,
     FailureReason,
     InvocationCancellationReviewFailed,
+    InvocationFailureCollectionFailed,
     InvocationFailureDatasetFailed,
     InvocationFailureExpressionEvaluationFailed,
     InvocationFailureOutputNotFound,
@@ -182,6 +183,7 @@ from galaxy.workflow.scheduling_dependencies import (
     DependencyType,
     SchedulingDependency,
     ToolInputsNotReadyWithDependencies,
+    unpopulated_collection_dependencies,
 )
 from galaxy.workflow.workflow_parameter_input_definitions import (
     check_validators,
@@ -915,6 +917,34 @@ def is_null_or_skipped(value: Any, step: WorkflowStep) -> bool:
 def subworkflow_output_label(workflow_output: WorkflowOutput) -> str:
     """Return the name of a subworkflow output on the subworkflow step that runs it."""
     return workflow_output.label or f"{workflow_output.workflow_step.order_index}:{workflow_output.output_name}"
+
+
+def wait_for_elements(
+    hdca: model.HistoryDatasetCollectionAssociation, input_step_id: int | None, output_step_id: int | None
+) -> None:
+    """Delay a step that needs the elements of a collection until it has them, fail the step if it never will."""
+    if hdca.collection.populated:
+        return
+    if not hdca.waiting_for_elements:
+        # If we are not waiting for elements, there was some
+        # problem creating the collection. Collection will never
+        # be populated.
+        # We want to be certain of this however, so refresh attribute ...
+        hdca.collection.expire_populated_state()
+        # ... and repeat check to avoid race condition
+        if not hdca.collection.populated:
+            raise FailWorkflowEvaluation(
+                why=InvocationFailureCollectionFailed(
+                    reason=FailureReason.collection_failed,
+                    hdca_id=hdca.id,
+                    workflow_step_id=input_step_id,
+                    dependent_workflow_step_id=output_step_id,
+                )
+            )
+    raise DelayedWorkflowEvaluation(
+        why=f"dependent collection [{hdca.id}] not yet populated with datasets",
+        dependencies=unpopulated_collection_dependencies(hdca.collection),
+    )
 
 
 # In place of the outputs of a step, or of one of its outputs, that don't exist yet.

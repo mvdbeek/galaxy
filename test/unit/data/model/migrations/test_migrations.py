@@ -145,6 +145,10 @@ def _column_names(engine, table_name) -> set[str]:
     return {column["name"] for column in inspect(engine).get_columns(table_name)}
 
 
+def _column_types(engine, table_name) -> dict[str, str]:
+    return {column["name"]: str(column["type"]) for column in inspect(engine).get_columns(table_name)}
+
+
 def _index_definitions(engine, table_name) -> set[tuple[str, tuple[str, ...], bool]]:
     indexes = inspect(engine).get_indexes(table_name)
     return {(index["name"], tuple(index["column_names"]), bool(index["unique"])) for index in indexes}
@@ -156,12 +160,13 @@ def test_workflow_loop_rounds(url_factory):  # noqa: F811
     with create_and_drop_database(db_url), disposing_engine(db_url) as engine:
         model.Base.metadata.create_all(engine)
         table = "workflow_invocation_loop_round"
-        columns = _column_names(engine, table)
+        columns = _column_types(engine, table)
         indexes = _index_definitions(engine, table)
         assert {(name, unique) for name, _, unique in indexes} >= {
             ("ix_wfi_loop_round_outer", True),
             ("ix_wfi_loop_round_nested", True),
         }
+        loop_type = _column_types(engine, "workflow_step")["loop"]
         manager = AlembicManager(engine)
         manager.stamp_model_head(GXY)
         alembic.command.downgrade(manager.alembic_cfg, WORKFLOW_LOOP_PARENT_REVISION)
@@ -173,9 +178,9 @@ def test_workflow_loop_rounds(url_factory):  # noqa: F811
 
         manager.upgrade(GXY)
 
-        assert _column_names(engine, table) == columns
+        assert _column_types(engine, table) == columns
         assert _index_definitions(engine, table) == indexes
-        assert "loop" in _column_names(engine, "workflow_step")
+        assert _column_types(engine, "workflow_step")["loop"] == loop_type
         for step_table in ("workflow_invocation_step", "workflow_invocation_output_value"):
             assert "loop_round_id" in _column_names(engine, step_table)
 

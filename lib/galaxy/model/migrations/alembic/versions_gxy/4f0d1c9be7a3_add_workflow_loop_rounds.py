@@ -11,6 +11,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Integer,
+    JSON,
     String,
     text,
 )
@@ -65,11 +66,11 @@ def upgrade() -> None:
             Column("workflow_invocation_id", Integer, ForeignKey("workflow_invocation.id"), nullable=False, index=True),
             Column("parent_round_id", Integer, ForeignKey(f"{round_table}.id"), index=True),
             Column("element_index", Integer, nullable=False),
-            Column("element_identifiers", JSONType),
+            Column("element_identifiers", JSON),
             Column("iteration", Integer, nullable=False),
             Column("state", String(64), nullable=False),
             Column("loop_outcome", String(64)),
-            Column("inputs", JSONType),
+            Column("inputs", JSON),
         )
         # A NULL parent_round_id never conflicts in a unique index, so loops that aren't nested need their own.
         for index_name, columns, condition in (

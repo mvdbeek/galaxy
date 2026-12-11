@@ -10,6 +10,7 @@ belong to one child invocation, each as a ``WorkflowInvocationLoopRound``. The s
 import re
 from collections.abc import (
     Callable,
+    Iterable,
     Iterator,
 )
 from enum import StrEnum
@@ -47,8 +48,10 @@ from galaxy.workflow.modules import (
     is_null_or_skipped,
     STEP_OUTPUT_DELAYED,
     subworkflow_output_label,
+    wait_for_elements,
     workflow_step_name,
 )
+from galaxy.workflow.scheduling_dependencies import dataset_dependencies
 
 if TYPE_CHECKING:
     from galaxy.model import (
@@ -433,7 +436,7 @@ def next_iteration_inputs(
     for input_name, rule in loop.inputs.items():
         value: Any = None
         if isinstance(rule.output_source, list):
-            values = [_previous_output(step, previous_outputs, source) for source in rule.output_source]
+            values = (_previous_output(step, previous_outputs, source) for source in rule.output_source)
             value = _pick_value(step, input_name, rule.pick_value, values)
         elif rule.output_source is not None:
             value = _previous_output(step, previous_outputs, rule.output_source)
@@ -465,13 +468,18 @@ def output_not_found(step: "WorkflowStep", output_name: str) -> FailWorkflowEval
     )
 
 
-def _pick_value(step: "WorkflowStep", input_name: str, pick_value: LoopPickValue | None, values: list[Any]) -> Any:
+def _pick_value(step: "WorkflowStep", input_name: str, pick_value: LoopPickValue | None, values: Iterable[Any]) -> Any:
     """Pick the value of several outputs, as CWL ``pickValue`` on a list of sources merged with ``merge_nested``.
 
     Null is decided as for a pick_value step, so a collection output is never null: the collection
-    of a skipped mapped-over branch is picked, where CWL would see null.
+    of a skipped mapped-over branch is picked, where CWL would see null. Values after the one picked are not read.
     """
-    non_null = [value for value in values if not _is_null(value, step)]
+    non_null = []
+    for value in values:
+        if not _is_null(value, step):
+            non_null.append(value)
+            if pick_value != LoopPickValue.the_only_non_null:
+                break
     if not non_null:
         raise loop_failure(step, f"Loop input '{input_name}': every output it is fed from is null.")
     if pick_value == LoopPickValue.the_only_non_null and len(non_null) > 1:
@@ -483,7 +491,14 @@ def _pick_value(step: "WorkflowStep", input_name: str, pick_value: LoopPickValue
 
 
 def _is_null(value: Any, step: "WorkflowStep") -> bool:
-    # A skipped job's outputs are expression.json datasets holding null, as for a pick_value step.
+    # A skipped job's outputs are expression.json datasets holding null, as for a pick_value step. An output that
+    # an inner loop is still to fill in may become a copy of one.
+    if (
+        isinstance(value, model.HistoryDatasetAssociation)
+        and value.is_pending_or_paused
+        and (value.extension == "expression.json" or value.is_unfilled_loop_output)
+    ):
+        raise DelayedWorkflowEvaluation(dependencies=dataset_dependencies(value))
     return value is None or is_null_or_skipped(value, step)
 
 
@@ -513,15 +528,13 @@ def check_feedback(
                 f"Loop input '{input_name}' does not take a dataset collection, output '{rule.output_source}' is one.",
             )
         first_value = first_inputs.get(input_name)
-        if (
-            is_collection
-            and isinstance(first_value, model.HistoryDatasetCollectionAssociation)
-            and _collection_shape(value.collection) != _collection_shape(first_value.collection)
-        ):
-            raise loop_failure(
-                step,
-                f"Loop input '{input_name}' must keep its collection type, element identifiers and their order.",
-            )
+        if is_collection and isinstance(first_value, model.HistoryDatasetCollectionAssociation):
+            wait_for_elements(value, step.id, step.id)
+            if _collection_shape(value.collection) != _collection_shape(first_value.collection):
+                raise loop_failure(
+                    step,
+                    f"Loop input '{input_name}' must keep its collection type, element identifiers and their order.",
+                )
 
 
 def _collection_shape(collection: model.DatasetCollection) -> tuple[Any, ...]:

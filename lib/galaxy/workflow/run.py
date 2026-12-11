@@ -1,6 +1,7 @@
 import logging
 import uuid
 from collections.abc import MutableMapping
+from dataclasses import replace
 from typing import (
     Any,
     Optional,
@@ -27,7 +28,6 @@ from galaxy.schema.invocation import (
     FAILURE_REASONS_EXPECTED,
     FailureReason,
     InvocationCancellationHistoryDeleted,
-    InvocationFailureCollectionFailed,
     InvocationFailureDatasetFailed,
     InvocationFailureJobFailed,
     InvocationFailureOutputNotFound,
@@ -232,6 +232,7 @@ class WorkflowInvoker:
                 f"Workflow invocation [{workflow_invocation.id}] exceeded maximum number of seconds allowed for scheduling [{maximum_duration}], failing."
             )
             workflow_invocation.set_state(model.WorkflowInvocation.states.FAILED)
+            workflow_invocation.fail_loops()
             # All jobs ran successfully, so we can save now
             self.trans.sa_session.add(workflow_invocation)
 
@@ -417,12 +418,15 @@ class WorkflowInvoker:
 
     def _invoke_step(self, invocation_step: WorkflowInvocationStep) -> bool | None:
         assert invocation_step.workflow_step.module
-        incomplete_or_none = invocation_step.workflow_step.module.execute(
-            self.trans,
-            self.progress,
-            invocation_step,
-            use_cached_job=self.progress.use_cached_job,
-        )
+        try:
+            incomplete_or_none = invocation_step.workflow_step.module.execute(
+                self.trans,
+                self.progress,
+                invocation_step,
+                use_cached_job=self.progress.use_cached_job,
+            )
+        finally:
+            self.progress.forget_element_identifiers()
         return incomplete_or_none
 
 
@@ -477,6 +481,7 @@ class WorkflowProgress:
         self.fully_scheduled = False
         self._step_invocations: dict[int, WorkflowInvocationStep] | None = None
         self._round_values: dict[int, WorkflowInvocationOutputValue] = {}
+        self._identified_datasets: list[model.HistoryDatasetAssociation] = []
         self.tracked_dependencies: set[SchedulingDependency] = set()
         self.untracked_delays: list[str] = []
         self.more_work = False
@@ -604,6 +609,22 @@ class WorkflowProgress:
         if self.loop_scope:
             self.step_invocations_by_step_id()[invocation_step.workflow_step.id] = invocation_step
 
+    def element_identifier(self, step_id: int) -> str | None:
+        """Return the identifier with which tools see the datasets of a step, in the body of a mapped-over loop.
+
+        As if the tools were mapped over the samples of the loop.
+        """
+        if not self.loop_scope:
+            return None
+        return self.loop_scope.input_identifiers.get(step_id, self.loop_scope.element_identifier)
+
+    def forget_element_identifiers(self) -> None:
+        """Take the identifiers off the datasets again, which other steps see with another one or none."""
+        for hda in self._identified_datasets:
+            if hasattr(hda, "element_identifier"):
+                del hda.element_identifier
+        self._identified_datasets.clear()
+
     def replacement_for_input(
         self,
         trans: "ProvidesHistoryContext",
@@ -707,41 +728,13 @@ class WorkflowProgress:
         if isinstance(replacement, MutableMapping) and replacement.get("__class__") == "NoReplacement":
             return NO_REPLACEMENT
         if isinstance(replacement, model.HistoryDatasetCollectionAssociation):
-            if not replacement.collection.populated:
-                if not replacement.waiting_for_elements:
-                    # If we are not waiting for elements, there was some
-                    # problem creating the collection. Collection will never
-                    # be populated.
-                    # We want to be certain of this however, so refresh attribute ...
-                    replacement.collection.expire_populated_state()
-                    # ... and repeat check to avoid race condition
-                    if not replacement.collection.populated:
-                        raise modules.FailWorkflowEvaluation(
-                            why=InvocationFailureCollectionFailed(
-                                reason=FailureReason.collection_failed,
-                                hdca_id=replacement.id,
-                                workflow_step_id=connection.input_step_id,
-                                dependent_workflow_step_id=output_step_id,
-                            )
-                        )
+            modules.wait_for_elements(replacement, connection.input_step_id, output_step_id)
 
-                delayed_why = f"dependent collection [{replacement.id}] not yet populated with datasets"
-                raise modules.DelayedWorkflowEvaluation(
-                    why=delayed_why,
-                    dependencies=unpopulated_collection_dependencies(replacement.collection),
-                )
-
-        if (
-            self.loop_scope
-            and self.loop_scope.element_identifier is not None
-            and isinstance(replacement, model.HistoryDatasetAssociation)
-            and not (
-                self.workflow_invocation.id == self.loop_scope.body_invocation_id
-                and output_step_id in self.loop_scope.shared_input_step_ids
-            )
-        ):
-            # As if the tool were mapped over the samples of the loop.
-            replacement.element_identifier = self.loop_scope.element_identifier  # type: ignore[attr-defined]
+        if isinstance(replacement, model.HistoryDatasetAssociation):
+            element_identifier = self.element_identifier(output_step_id)
+            if element_identifier is not None:
+                replacement.element_identifier = element_identifier  # type: ignore[attr-defined]
+                self._identified_datasets.append(replacement)
 
         if isinstance(replacement, model.DatasetCollection):
             raise NotImplementedError
@@ -912,8 +905,16 @@ class WorkflowProgress:
             if hasattr(output_object, "history_content_type"):
                 invocation_step.add_output(output_name, output_object)
         for workflow_output in step.workflow_outputs:
-            if workflow_output.output_name in outputs:
+            if workflow_output.output_name in outputs and not self._has_output_value(workflow_output):
                 self._record_workflow_output(step, workflow_output, outputs[workflow_output.output_name])
+
+    def _has_output_value(self, workflow_output: "WorkflowOutput") -> bool:
+        statement = select(WorkflowInvocationOutputValue.id).where(
+            WorkflowInvocationOutputValue.workflow_invocation_id == self.workflow_invocation.id,
+            WorkflowInvocationOutputValue.workflow_output_id == workflow_output.id,
+            WorkflowInvocationOutputValue.loop_round_id == (self.loop_scope.loop_round.id if self.loop_scope else None),
+        )
+        return self.module_injector.trans.sa_session.scalar(statement.limit(1)) is not None
 
     def _record_workflow_output(self, step: "WorkflowStep", workflow_output: "WorkflowOutput", output: Any) -> None:
         if output is NO_REPLACEMENT:
@@ -994,6 +995,14 @@ class WorkflowProgress:
         scheduled_by_parent = self.scheduled_by_parent or bool(
             subworkflow_collection_info and step.subworkflow and workflow_has_loop(step.subworkflow)
         )
+        loop_scope = self.loop_scope
+        if loop_scope:
+            identifiers = {
+                connection.input_subworkflow_step_id: self.element_identifier(connection.output_step_id)
+                for connection in step.input_connections
+                if connection.input_subworkflow_step_id is not None
+            }
+            loop_scope = replace(loop_scope, input_identifiers=identifiers)
         if not scheduled_by_parent:
             subworkflow_invocation.scheduler = self.workflow_invocation.scheduler
         workflow_run_config = workflow_request_to_run_config(subworkflow_invocation, use_cached_job)
@@ -1004,7 +1013,7 @@ class WorkflowProgress:
             subworkflow_collection_info=subworkflow_collection_info,
             when_values=when_values,
             value_from_values=value_from_values,
-            loop_scope=self.loop_scope,
+            loop_scope=loop_scope,
         )
         subworkflow_progress.scheduled_by_parent = scheduled_by_parent
         subworkflow_invocation = subworkflow_progress.workflow_invocation

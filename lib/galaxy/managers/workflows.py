@@ -741,15 +741,27 @@ class WorkflowsManager(sharable.SharableModelManager[model.StoredWorkflow], dele
 
     def request_invocation_cancellation(self, trans: ProvidesUserContext, decoded_invocation_id: int):
         workflow_invocation = self.get_invocation(trans, decoded_invocation_id, check_ownership=True)
-        cancelled = workflow_invocation.cancel()
-
-        if cancelled:
-            workflow_invocation.add_message(InvocationCancellationUserRequest(reason="user_request"))
-            trans.sa_session.add(workflow_invocation)
-
+        self._cancel_invocation(trans, workflow_invocation)
         trans.sa_session.commit()
 
         return workflow_invocation
+
+    def _cancel_invocation(self, trans: ProvidesUserContext, workflow_invocation: WorkflowInvocation) -> None:
+        being_scheduled = workflow_invocation.active
+        if not workflow_invocation.cancel():
+            return
+        workflow_invocation.add_message(InvocationCancellationUserRequest(reason="user_request"))
+        trans.sa_session.add(workflow_invocation)
+        if not workflow_invocation.scheduled_by_parent:
+            # The monitor goes on from here.
+            return
+        if being_scheduled:
+            # With the invocation that the monitor schedules, to not interfere with it while it creates jobs.
+            if parent := workflow_invocation.parent_invocation:
+                self._cancel_invocation(trans, parent)
+        else:
+            workflow_invocation.cancel_invocation_steps()
+            workflow_invocation.mark_cancelled()
 
     def get_invocation_step(
         self,

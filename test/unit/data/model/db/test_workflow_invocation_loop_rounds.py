@@ -132,6 +132,36 @@ def test_recursive_job_state_summary_without_loop(session):
     assert invocation.compute_recursive_job_state_summary() == {"ok": 2}
 
 
+@pytest.mark.parametrize(
+    "end, state, end_state",
+    [
+        # A loop that ended stays as it is when the workflow fails.
+        ("fail", "scheduled", "scheduled"),
+        ("fail", "ready", "failed"),
+        ("cancel_invocation_steps", "scheduled", "cancelled"),
+        ("cancel_invocation_steps", "ready", "cancelled"),
+    ],
+)
+def test_the_end_of_an_invocation_ends_its_loops(session, end, state, end_state):
+    tree = make_tree(session, 2, child_state=state)
+    tree.child.handler = "main"
+    getattr(tree.invocation, end)()
+    assert tree.child.state == end_state
+
+
+@pytest.mark.parametrize("reached", [True, False])
+def test_the_end_of_an_invocation_with_a_subworkflow(session, reached):
+    """The monitor ends the invocations of subworkflows without loops."""
+    tree = make_tree(session, None, child_state="ready" if reached else "new")
+    if reached:
+        tree.child.handler, tree.child.scheduler = "main", "default"
+    state = tree.child.state
+    tree.invocation.fail()
+    assert (tree.invocation.state, tree.child.state) == ("failed", state)
+    tree.invocation.cancel_invocation_steps()
+    assert tree.child.state == "cancelling"
+
+
 @pytest.mark.parametrize("rounds", [None, 3])
 @pytest.mark.parametrize("child_state, complete", [("completed", True), ("scheduled", False)])
 def test_subworkflow_step_is_complete_when_its_invocation_is(session, rounds, child_state, complete):

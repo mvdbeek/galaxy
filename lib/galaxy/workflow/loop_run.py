@@ -93,9 +93,8 @@ class LoopScope:
     loop_round: WorkflowInvocationLoopRound
     # Set in a mapped-over loop: tools see datasets of the sample as elements with this identifier.
     element_identifier: str | None
-    # The invocation whose steps the loop body is, and those of its input steps that are the same for all samples.
-    body_invocation_id: int
-    shared_input_step_ids: frozenset[int]
+    # The same for the datasets of the invocation's input steps: none for an input that is the same for all samples.
+    input_identifiers: dict[int, str | None]
     # Which invocation a workflow's steps have their state for, and the steps, to set them up once for many rounds.
     prepared: dict[int, tuple[int, list["WorkflowStep"]]]
 
@@ -238,6 +237,8 @@ class LoopRun:
         pending = [self.invocation]
         while pending:
             invocation = pending.pop()
+            # One that no round has reached has no handler yet.
+            invocation.handler = self.progress.workflow_invocation.handler
             invocation.set_state(model.WorkflowInvocation.states.SCHEDULED)
             pending.extend(association.subworkflow_invocation for association in invocation.subworkflow_invocations)
 
@@ -358,25 +359,35 @@ class LoopRun:
             references = {name: _reference(next_inputs[name], outputs, inputs) for name in self.loop.inputs}
             sample.inputs_by_round[self._new_round(sample, references).iteration] = next_inputs
 
-    def _schedule_round(self, sample: LoopSample, loop_round: WorkflowInvocationLoopRound) -> None:
-        inputs = self._round_inputs(sample, loop_round.iteration)
-        inherited_identifier = self.progress.loop_scope.element_identifier if self.progress.loop_scope else None
-        scope = LoopScope(
+    def _loop_scope(self, sample: LoopSample, loop_round: WorkflowInvocationLoopRound) -> LoopScope:
+        # In a loop that isn't mapped over, that of the loop around it.
+        inherited = self.progress.loop_scope.element_identifier if self.progress.loop_scope else None
+        element_identifier = sample.identifiers[-1] if sample.identifiers else inherited
+        sources = {connection.input_name: connection.output_step_id for connection in self.step.input_connections}
+        input_identifiers: dict[int, str | None] = {}
+        for name, input_step in self.input_steps.items():
+            if name in sample.elements or name in self.loop.inputs:
+                input_identifiers[input_step.id] = element_identifier
+            else:
+                input_identifiers[input_step.id] = (
+                    self.progress.element_identifier(sources[name]) if name in sources else None
+                )
+        return LoopScope(
             loop_round=loop_round,
-            element_identifier=sample.identifiers[-1] if sample.identifiers else inherited_identifier,
-            body_invocation_id=self.invocation.id,
-            shared_input_step_ids=frozenset(
-                input_step.id
-                for name, input_step in self.input_steps.items()
-                if name not in sample.elements and name not in self.loop.inputs
-            ),
+            element_identifier=element_identifier,
+            input_identifiers=input_identifiers,
             prepared=self.prepared,
         )
+
+    def _schedule_round(self, sample: LoopSample, loop_round: WorkflowInvocationLoopRound) -> None:
+        if not self._may_schedule_jobs():
+            raise modules.DelayedWorkflowEvaluation(why="Not all rounds scheduled.", inherited=True)
+        inputs = self._round_inputs(sample, loop_round.iteration)
         invoker = self.progress.loop_round_invoker(
             self.trans,
             self.step,
             self.invocation,
-            scope,
+            self._loop_scope(sample, loop_round),
             input_overrides={self.input_steps[name].id: inputs[name] for name in self.input_steps if name in inputs},
             when_values=[False] if loop_round.loop_outcome == LoopOutcome.SKIPPED else None,
             use_cached_job=self.use_cached_job,
@@ -401,6 +412,26 @@ class LoopRun:
             raise failure
         for earlier_round in sample.rounds[:-1]:
             earlier_round.state = RoundState.SCHEDULED
+        self._abandon_inner_loops(sample)
+
+    def _abandon_inner_loops(self, sample: LoopSample) -> None:
+        """End the loops inside the rounds of a sample that failed, as these rounds are not scheduled any further."""
+        self.sa_session.flush()
+        round_ids = [loop_round.id for loop_round in sample.rounds]
+        while round_ids:
+            subworkflow_steps = select(WorkflowInvocationStep).where(
+                WorkflowInvocationStep.loop_round_id.in_(round_ids),
+                WorkflowInvocationStep.workflow_step.has(type="subworkflow"),
+            )
+            for record in self.sa_session.scalars(subworkflow_steps):
+                # Jobs that wait for these are paused, as for a failed job.
+                record.abandon_loop_outputs(model.Dataset.states.ERROR, "The loop around this one failed.")
+            inner_rounds = self.sa_session.scalars(
+                select(WorkflowInvocationLoopRound).where(WorkflowInvocationLoopRound.parent_round_id.in_(round_ids))
+            ).all()
+            for inner_round in inner_rounds:
+                inner_round.loop_outcome = inner_round.loop_outcome or LoopOutcome.FAILED
+            round_ids = [inner_round.id for inner_round in inner_rounds]
 
     # ---- Inputs ------------------------------------------------------------
 
@@ -504,17 +535,24 @@ class LoopRun:
     def _evaluate_value_from(self, expression: str, inputs: dict[str, Any], value: Any) -> Any:
         if not SELF_REFERENCE.search(expression):
             value = None
-        return modules.evaluate_loop_value_from(
-            self.progress, self.step, expression, read_inputs(expression, inputs), value
-        )
+        read = read_inputs(expression, inputs)
+        self._wait_for_lists([*read.values(), value])
+        return modules.evaluate_loop_value_from(self.progress, self.step, expression, read, value)
 
     def _evaluate_when(self, inputs: dict[str, Any]) -> bool:
         # The step's value_from was applied once, to the first round's inputs; never on fed-back values.
         step_state: dict[str | None, Any] = dict(read_inputs(str(self.step.when_expression), inputs).items())
+        self._wait_for_lists(step_state.values())
         _, when_value = modules.evaluate_step_expressions(
             self.progress, self.step, step_state, evaluate_value_from=False
         )
         return bool(when_value)
+
+    def _wait_for_lists(self, values: Iterable[Any]) -> None:
+        """Wait until the elements of lists that an expression reads are known."""
+        for value in values:
+            if isinstance(value, model.HistoryDatasetCollectionAssociation):
+                modules.wait_for_elements(value, self.step.id, self.step.id)
 
     # ---- Outputs -----------------------------------------------------------
 
@@ -634,7 +672,7 @@ class LoopRun:
 
     def _finish(self, sample: LoopSample) -> None:
         # A round that isn't fully scheduled yet keeps the loop going after its outputs are known.
-        if sample.rounds[-1].state == RoundState.SCHEDULED or sample.failed:
+        if sample.rounds[-1].state in (RoundState.SCHEDULED, RoundState.FINISHED) or sample.failed:
             sample.rounds[-1].state = RoundState.FINISHED
             sample.check_finished()
 
@@ -682,24 +720,31 @@ class _LastRoundOutputs:
 
     def _output(self, label: str, values: list[Any]) -> tuple[Any, list[bool]]:
         """Return an output of the loop, and for each sample whether it still waits to be filled in."""
-        hdas, recorded = self._recorded_datasets(label)
+        recorded = self.recorded.get(label)
         if recorded is None:
             example = self._example(label, values)
             if isinstance(example, model.HistoryDatasetAssociation):
                 return self._record_datasets(label, values, example)
             return self._record_others(label, values)
+        hdas = self._one_dataset_per_sample(recorded)
+        if hdas is None:
+            # A collection is recorded once all samples have theirs.
+            return recorded, [False] * len(values)
         waiting = []
         for sample, hda, value in zip(self.samples, hdas, values, strict=True):
             waiting.append(not sample.finished and not self._fill(label, hda, value))
         return recorded, waiting
 
-    def _recorded_datasets(self, label: str) -> tuple[list[model.HistoryDatasetAssociation], Any]:
-        recorded = self.recorded.get(label)
-        if isinstance(recorded, model.HistoryDatasetCollectionAssociation):
-            if not self.run.mapped:
-                return [], None
-            return list(recorded.collection.dataset_instances), recorded
-        return [recorded] if recorded is not None else [], recorded
+    def _one_dataset_per_sample(self, recorded: Any) -> list[model.HistoryDatasetAssociation] | None:
+        """Return the datasets that ``_record_datasets`` recorded, ``None`` for what ``_record_others`` did."""
+        if isinstance(recorded, model.HistoryDatasetAssociation):
+            return [recorded]
+        if not self.run.collection_info:
+            return None
+        mapped_over_type = self.run.collection_info.structure.collection_type_description.collection_type
+        if recorded.collection.collection_type != mapped_over_type:
+            return None
+        return list(recorded.collection.dataset_instances)
 
     def _example(self, label: str, values: list[Any]) -> Any:
         """A value of the output in any round, to tell what kind of output it is."""

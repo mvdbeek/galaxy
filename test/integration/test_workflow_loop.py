@@ -1213,6 +1213,157 @@ steps:
         for previous, iteration, branch in zip(iterations, iterations[1:], ["small", "small", "big"]):
             assert self._round_output(iteration, "d", "output") == self._round_output(previous, branch, "out_file1")
 
+    def test_loop_default_and_pick_value_wait_for_the_datasets_they_read(self):
+        # The test reads only the counter n, so nothing else waits for the job whose output is null.
+        loops = {
+            "default": "{outputSource: onull, default: 10}",
+            "first": "{outputSource: [onull, o1], pickValue: first_non_null}",
+            "only": "{outputSource: [onull, o1], pickValue: the_only_non_null}",
+        }
+        body = """
+class: GalaxyWorkflow
+inputs:
+  i1: int
+  n: int
+outputs:
+  o1:
+    outputSource: add/sum
+  onull:
+    outputSource: nothing/int_out
+steps:
+  add:
+    tool_id: expression_add_int
+    in:
+      a: i1
+  nothing:
+    tool_id: expression_null_handling_integer
+"""
+        outputs = "".join(f"  {label}:\n    outputSource: {label}/o1\n" for label in loops)
+        steps = "".join(f"""
+  {label}:
+    in:
+      i1: i1
+      n: n
+    when: $(inputs.n < 2)
+    loop:
+      i1: {rule}
+      n:
+        valueFrom: $(inputs.n + 1)
+    run:
+{indent(body, " " * 6)}
+""" for label, rule in loops.items())
+        workflow = f"class: GalaxyWorkflow\ninputs:\n  i1: int\n  n: int\noutputs:\n{outputs}steps:{steps}"
+        summary = self._run(workflow, {"i1": {"value": 1, "type": "raw"}, "n": {"value": 0, "type": "raw"}})
+        assert {label: self._output_value(summary, label) for label in loops} == {"default": 11, "first": 3, "only": 3}
+
+    def test_loop_pick_value_of_datasets_does_not_wait(self):
+        # A dataset that is not a parameter value is never null, so nothing is read from it.
+        workflow = """
+class: GalaxyWorkflow
+inputs:
+  i1: int
+  d: data
+outputs:
+  od:
+    outputSource: loop/od
+steps:
+  loop:
+    in:
+      i1: i1
+      d: d
+    when: $(inputs.i1 < 3)
+    loop:
+      i1:
+        valueFrom: $(inputs.i1 + 1)
+      d: {outputSource: [od, od2], pickValue: first_non_null}
+    run:
+      class: GalaxyWorkflow
+      inputs:
+        i1: int
+        d: data
+      outputs:
+        od:
+          outputSource: slow/out_file1
+        od2:
+          outputSource: other/out_file1
+      steps:
+        slow:
+          tool_id: cat_data_and_sleep
+          state:
+            sleep_time: 8
+          in:
+            input1: d
+        other:
+          tool_id: cat1
+          in:
+            input1: d
+"""
+        summary = self._run(
+            workflow,
+            {"i1": {"value": 1, "type": "raw"}, "d": {"type": "File", "content": "x\n", "file_type": "txt"}},
+        )
+        jobs = self.dataset_populator.history_jobs(summary.history_id)
+        first, second = sorted(
+            (job for job in jobs if job["tool_id"] == "cat_data_and_sleep"), key=lambda job: job["create_time"]
+        )
+        assert second["create_time"] < first["update_time"]
+
+    def test_loop_feeds_back_a_discovered_list(self):
+        self._assert_feeds_back_a_discovered_list("$(inputs.i1 < 3)")
+
+    def test_loop_reads_the_length_of_a_discovered_list(self):
+        # The job that finds the elements of the list has not run when the round is scheduled.
+        self._assert_feeds_back_a_discovered_list("$(inputs.i1 < 3 && inputs.c.length == 2)")
+
+    def _assert_feeds_back_a_discovered_list(self, when: str) -> None:
+        workflow = f"""
+class: GalaxyWorkflow
+inputs:
+  i1: int
+  c:
+    type: collection
+    collection_type: list
+outputs:
+  oc:
+    outputSource: loop/oc
+steps:
+  loop:
+    in:
+      i1: i1
+      c: c
+    when: {when!r}
+    loop:
+      i1:
+        valueFrom: $(inputs.i1 + 1)
+      c: oc
+    run:
+      class: GalaxyWorkflow
+      inputs:
+        i1: int
+        c:
+          type: collection
+          collection_type: list
+      outputs:
+        oc:
+          outputSource: split/split_output
+      steps:
+        reduce:
+          tool_id: cat_list
+          in:
+            input1: c
+        split:
+          tool_id: collection_split_on_column
+          in:
+            input1: reduce/out_file1
+"""
+        elements = [{"identifier": name, "content": f"{name}\t{name}\n", "ext": "tabular"} for name in ("s1", "s2")]
+        summary = self._run(
+            workflow,
+            {"i1": {"value": 1, "type": "raw"}, "c": {"collection_type": "list", "elements": elements}},
+        )
+        assert self._outcomes(summary.invocation_id) == ["continue", "stop"]
+        assert list(self._output_collection_values(summary, "oc")) == ["s1", "s2"]
+
     def test_validate_loop_fail_list_output_source(self):
         for rule, message in (
             ("{outputSource: [osmall, missing], pickValue: first_non_null}", "'missing', which is not an output"),
