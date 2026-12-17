@@ -888,6 +888,7 @@ class ExtendedJobOutputs:
             self.job.command_line = command_line
         for output_name, output_dict in context.metadata_params["outputs"].items():
             set_output_metadata(context, output_name, output_dict, self.outputs[output_name])
+        self.export_store.push_metadata_files()
         self.export_store.finalize()
 
 
@@ -1015,9 +1016,11 @@ def _ensure_supported_output(
     datatype = dataset.datatypes_registry.get_datatype_by_extension_or_default(extension)
     if datatype.composite_type:
         raise UnsupportedOutputError(f"Output {output_name} is a composite dataset")
-    if any(isinstance(spec.param, FileParameter) for spec in datatype.metadata_spec.values()):
-        # Metadata files are model objects.
-        raise UnsupportedOutputError(f"Output {output_name} may have metadata files")
+    if dataset.dataset.store_by != "uuid" and any(
+        isinstance(spec.param, FileParameter) for spec in datatype.metadata_spec.values()
+    ):
+        # Without the model, metadata files have no id to store them by.
+        raise UnsupportedOutputError(f"Output {output_name} may have metadata files, which are stored by id")
 
 
 def _set_metadata_without_model(tool_job_working_directory: Path) -> None:

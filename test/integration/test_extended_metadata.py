@@ -169,6 +169,37 @@ class TestExtendedMetadataIntegration(integration_util.IntegrationTestCase):
         # The job logs each download to its stdout, which must not end up in every fetched dataset.
         assert infos == ["uploaded txt file", "uploaded txt file"]
 
+    def test_tool_outputs_get_metadata_files(self, history_id):
+        self._assert_output_gets_metadata_file(history_id, "1.bam", "bam", "cat", "input1", "bam_index")
+        vcf_output = self._assert_output_gets_metadata_file(
+            history_id, "test.vcf.gz", "vcf_bgzip", "vcf_bgzip_test", "input", "tabix_index"
+        )
+        # The tool fails without the index of its input.
+        response = self.dataset_populator.run_tool(
+            "vcf_bgzip_test", {"input": {"src": "hda", "id": vcf_output["id"]}}, history_id
+        )
+        self.dataset_populator.wait_for_job(response["jobs"][0]["id"], assert_ok=True)
+
+    def _assert_output_gets_metadata_file(self, history_id, test_data, extension, tool_id, input_name, metadata_file):
+        uploaded = self.dataset_populator.new_dataset_from_test_data(
+            history_id, self.test_data_resolver, test_data, extension
+        )
+        response = self.dataset_populator.run_tool(
+            tool_id, {input_name: {"src": "hda", "id": uploaded["id"]}}, history_id
+        )
+        self.dataset_populator.wait_for_job(response["jobs"][0]["id"], assert_ok=True)
+        output = response["outputs"][0]
+        # The metadata process writes the output's index to the object store, and Galaxy
+        # creates its MetadataFile when it imports the output.
+        indexes = [
+            self._get(f"datasets/{hda['id']}/metadata_file", data={"metadata_file": metadata_file})
+            for hda in (uploaded, output)
+        ]
+        for index in indexes:
+            self._assert_status_code_is(index, 200)
+        assert indexes[0].content == indexes[1].content
+        return output
+
     def test_fetched_list_elements_get_default_permissions(self, history_id):
         self.dataset_collection_populator.create_list_in_history(
             history_id, contents=["a\n", "b\n"], direct_upload=True, wait=True
