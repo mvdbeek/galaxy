@@ -17,9 +17,16 @@ import logging
 import os
 import sys
 import traceback
+from dataclasses import (
+    dataclass,
+    field,
+)
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import (
+    Any,
+    Protocol,
+)
 
 try:
     from pulsar.client.staging import COMMAND_VERSION_FILENAME
@@ -70,6 +77,7 @@ from galaxy.objectstore import (
     build_object_store_from_config,
     ObjectStore,
 )
+from galaxy.schema.states import JobState
 from galaxy.tool_util.output_checker import (
     AnyJobMessage,
     check_output,
@@ -314,6 +322,288 @@ def load_output_metadata(
     return file_dict
 
 
+def read_tool_streams(tool_job_working_directory: Path, is_celery_task: bool) -> tuple[str, str]:
+    """Return the standard output and error of the tool the job ran."""
+    working_directory = os.fspath(tool_job_working_directory)
+    outputs_directory = os.path.join(working_directory, "outputs")
+    if not os.path.exists(outputs_directory):
+        outputs_directory = working_directory
+    metadata_directory = os.path.join(working_directory, "metadata")
+
+    # TODO: constants...
+    locations = [
+        (metadata_directory, "tool_"),
+        (outputs_directory, "tool_"),
+        (working_directory, ""),
+    ]
+    for directory, prefix in locations:
+        if directory and os.path.exists(os.path.join(directory, f"{prefix}stdout")):
+            with open(os.path.join(directory, f"{prefix}stdout"), "rb") as f:
+                tool_stdout = unicodify(f.read(MAX_STDIO_READ_BYTES), strip_null=True)
+            with open(os.path.join(directory, f"{prefix}stderr"), "rb") as f:
+                tool_stderr = unicodify(f.read(MAX_STDIO_READ_BYTES), strip_null=True)
+            break
+    else:
+        if os.path.exists(os.path.join(tool_job_working_directory, "task_0")):
+            # We have a task splitting job
+            tool_stdout = ""
+            tool_stderr = ""
+            paths = tool_job_working_directory.glob("task_*")
+            for path in paths:
+                with open(path / "outputs" / "tool_stdout", "rb") as f:
+                    task_stdout = unicodify(f.read(MAX_STDIO_READ_BYTES), strip_null=True)
+                    if task_stdout:
+                        tool_stdout = f"{tool_stdout}[{path.name} stdout]\n{task_stdout}\n"
+                with open(path / "outputs" / "tool_stderr", "rb") as f:
+                    task_stderr = unicodify(f.read(MAX_STDIO_READ_BYTES), strip_null=True)
+                    if task_stderr:
+                        tool_stderr = f"{tool_stderr}[{path.name} stderr]\n{task_stderr}\n"
+        else:
+            wdc = os.listdir(tool_job_working_directory)
+            odc = os.listdir(outputs_directory)
+            if not is_celery_task:
+                error_desc = "Failed to find tool_stdout or tool_stderr for this job, cannot collect metadata"
+                error_extra = f"Working dir contents [{wdc}], output directory contents [{odc}]"
+                log.warning(f"{error_desc}. {error_extra}")
+                raise Exception(error_desc)
+            else:
+                tool_stdout = tool_stderr = ""
+    return tool_stdout, tool_stderr
+
+
+def check_job_output(
+    tool_job_working_directory: Path,
+    metadata_params: dict[str, Any],
+    tool_provided_metadata: BaseToolProvidedMetadata,
+    tool_stdout: str,
+    tool_stderr: str,
+) -> tuple[JobState, str, str, list[AnyJobMessage]]:
+    """Check the tool's exit code and streams.
+
+    Return the final job state, the streams as the job reports them, and the job messages.
+    """
+    tool_dict = metadata_params["tool"]
+    stdio_exit_code_dicts, stdio_regex_dicts = tool_dict["stdio_exit_codes"], tool_dict["stdio_regexes"]
+    stdio_exit_codes = list(map(ToolStdioExitCode, stdio_exit_code_dicts))
+    stdio_regexes = list(map(ToolStdioRegex, stdio_regex_dicts))
+    job_id_tag = metadata_params["job_id_tag"]
+
+    # The current directory is not the job directory when this runs as a Celery task.
+    exit_code_file = default_exit_code_file(tool_job_working_directory, job_id_tag)
+    tool_exit_code = read_exit_code_from(exit_code_file, job_id_tag)
+
+    check_output_detected_state, tool_stdout, tool_stderr, job_messages = check_output(
+        stdio_regexes, stdio_exit_codes, tool_stdout, tool_stderr, tool_exit_code
+    )
+    job_messages.extend(
+        runtime_environment_job_messages(
+            str(tool_job_working_directory), tool_dict.get("required_runtime_environment_variables", [])
+        )
+    )
+    if check_output_detected_state == DETECTED_JOB_STATE.OK and not tool_provided_metadata.has_failed_outputs():
+        final_job_state = JobState.OK
+    else:
+        final_job_state = JobState.ERROR
+    return final_job_state, tool_stdout, tool_stderr, job_messages
+
+
+def read_version_string(tool_job_working_directory: Path, metadata_params: dict[str, Any]) -> str | None:
+    default_version_string_path = os.path.join("outputs", COMMAND_VERSION_FILENAME)
+    version_string_path = tool_job_working_directory / metadata_params.get(
+        "compute_version_path", default_version_string_path
+    )
+    return collect_shrinked_content_from_path(version_string_path)
+
+
+def read_command_line(tool_script_file: Path) -> str | None:
+    """Return the command line of the tool, without the command that reports its version."""
+    if not os.path.exists(tool_script_file):
+        return None
+    with open(tool_script_file) as command_fh:
+        command_line_lines = []
+        for i, line in enumerate(command_fh):
+            if i == 0 and line.endswith("COMMAND_VERSION 2>&1;"):
+                # Don't record version command as part of command line
+                continue
+            command_line_lines.append(line)
+        return "".join(command_line_lines).strip()
+
+
+class OutputExportStore(Protocol):
+    def add_dataset(self, dataset) -> None: ...
+
+
+@dataclass
+class JobOutputsContext:
+    """What setting the metadata of a job's outputs needs to know about the job."""
+
+    tool_job_working_directory: Path
+    metadata_params: dict[str, Any]
+    tool_provided_metadata: BaseToolProvidedMetadata
+    datatypes_registry: galaxy.datatypes.registry.Registry
+    metadata_tmp_files_dir: str
+    extended_metadata_collection: bool
+    object_store: ObjectStore | None = None
+    export_store: OutputExportStore | None = None
+    final_job_state: str = JobState.OK
+    expression_context: ExpressionContext | None = None
+    version_string: str | None = None
+    # The datasets that the tool provided metadata names as unnamed outputs, by dataset id.
+    unnamed_id_to_path: dict[int, str] = field(default_factory=dict)
+    unnamed_is_deferred: dict[int, bool] = field(default_factory=dict)
+    output_collection_security_error: OutputCollectionSecurityError | None = None
+
+    def set_meta(self, dataset_instance, file_dict, set_meta_kwds, groom_directory_content=True) -> None:
+        if not self.extended_metadata_collection:
+            set_meta_kwds["metadata_tmp_files_dir"] = self.metadata_tmp_files_dir
+        set_meta_with_tool_provided(
+            dataset_instance,
+            file_dict,
+            set_meta_kwds,
+            self.datatypes_registry,
+            self.metadata_params.get("max_metadata_value_size") or 0,
+            groom_directory_content=groom_directory_content,
+        )
+
+
+def set_output_metadata(
+    context: JobOutputsContext, output_name: str, output_dict: dict[str, Any], dataset
+) -> dict[str, Any]:
+    """Set the metadata of the output ``output_name``, and record whether that succeeded.
+
+    Return the keyword arguments for the datatype's ``set_meta``.
+    """
+    tool_job_working_directory = context.tool_job_working_directory
+    metadata_params = context.metadata_params
+    tool_provided_metadata = context.tool_provided_metadata
+    object_store = context.object_store
+    export_store = context.export_store
+    final_job_state = context.final_job_state
+    unnamed_id_to_path = context.unnamed_id_to_path
+    output_collection_security_error = context.output_collection_security_error
+    dataset_instance_id = output_dict["id"]
+
+    filename_kwds = tool_job_working_directory / f"metadata/metadata_kwds_{output_name}"
+    filename_out = tool_job_working_directory / f"metadata/metadata_out_{output_name}"
+    filename_results_code = tool_job_working_directory / f"metadata/metadata_results_{output_name}"
+    override_metadata = tool_job_working_directory / f"metadata/metadata_override_{output_name}"
+    dataset_filename_override = output_dict["filename_override"]
+    dataset_filename_fallback = output_dict.get("filename_fallback")
+    # Params written before this key existed are for job outputs, which are groomed.
+    groom_directory_content = output_dict.get("groom_directory_content", True)
+    # Same block as below...
+    set_meta_kwds = stringify_dictionary_keys(
+        json.load(open(filename_kwds))
+    )  # load kwds; need to ensure our keywords are not unicode
+    object_store_update_actions = []
+    job_extra_files_dir_name: str | None = None
+    try:
+        if output_collection_security_error:
+            raise output_collection_security_error
+        is_deferred = bool(context.unnamed_is_deferred.get(dataset_instance_id))
+        dataset.metadata_deferred = is_deferred
+        if not is_deferred:
+            external_filename = resolve_output_path(
+                dataset,
+                unnamed_id_to_path.get(dataset_instance_id, dataset_filename_override),
+                dataset_filename_override,
+                dataset_filename_fallback,
+                tool_job_working_directory,
+            )
+            # override filename if we're dealing with outputs to working directory and dataset is not linked to
+            link_data_only = metadata_params.get("link_data_only")
+            if not link_data_only:
+                job_extra_files_dir_name = set_output_paths(
+                    dataset, external_filename, dataset_filename_override, tool_job_working_directory, object_store
+                )
+        file_dict = load_output_metadata(dataset, output_name, override_metadata, tool_provided_metadata)
+        if output_dict.get("validate", False):
+            set_validated_state(dataset)
+
+        if context.extended_metadata_collection:
+            if not object_store or not export_store:
+                # Can't happen, but type system doesn't know
+                raise Exception("object_store not built")
+            if not is_deferred and not link_data_only:
+                if dataset_instance_id not in unnamed_id_to_path:
+                    object_store_update_actions.append(
+                        partial(push_if_necessary, object_store, dataset, external_filename)
+                    )
+                object_store_update_actions.append(partial(reset_external_filename, dataset))
+            object_store_update_actions.append(partial(dataset.set_total_size))
+            object_store_update_actions.append(partial(export_store.add_dataset, dataset))
+            if dataset_instance_id not in unnamed_id_to_path and not dataset.dataset.purged:
+                object_store_update_actions.append(
+                    partial(
+                        collect_extra_files,
+                        object_store,
+                        dataset,
+                        str(tool_job_working_directory),
+                        extra_files_dir_name=job_extra_files_dir_name,
+                    )
+                )
+                dataset_state = "deferred" if (is_deferred and final_job_state == "ok") else final_job_state
+                if not dataset.state == dataset.states.ERROR:
+                    # Don't overwrite failed state (for invalid content) here
+                    dataset.state = dataset.dataset.state = dataset_state
+                # We're going to run through set_metadata in collect_dynamic_outputs with more contextual metadata,
+                # so only run set_meta for fixed outputs
+                if not dataset.dataset.purged:
+                    context.set_meta(dataset, file_dict, set_meta_kwds, groom_directory_content)
+            # TODO: merge expression_context into tool_provided_metadata so we don't have to special case this (here and in _finish_dataset)
+            meta = tool_provided_metadata.get_dataset_meta(output_name, dataset.dataset.id, dataset.dataset.uuid)
+            expression_context: ExpressionContext | None
+            if meta:
+                expression_context = ExpressionContext(meta, context.expression_context)
+            else:
+                expression_context = context.expression_context
+            assert expression_context is not None
+            dataset.blurb = "done"
+            dataset.peek = "no peek"
+            dataset.info = dataset.info or ""
+            # Discovered datasets (as fetched by data fetch) keep their own info, not the job's output.
+            if not getattr(dataset, "discovered", False):
+                if expression_context["stdout"].strip():
+                    # Ensure white space between entries
+                    dataset.info = f"{dataset.info.rstrip()}\n{expression_context['stdout'].strip()}"
+                if expression_context["stderr"].strip():
+                    # Ensure white space between entries
+                    dataset.info = f"{dataset.info.rstrip()}\n{expression_context['stderr'].strip()}"
+            dataset.tool_version = context.version_string
+            if not final_job_state == JobState.ERROR:
+                line_count = expression_context.get("line_count", None)
+                dataset.set_peek(line_count=line_count)
+            for context_key in TOOL_PROVIDED_JOB_METADATA_KEYS:
+                if context_key in expression_context:
+                    context_value = expression_context[context_key]
+                    setattr(dataset, context_key, context_value)
+        else:
+            if dataset_instance_id not in unnamed_id_to_path and not dataset.dataset.purged:
+                # We're going to run through set_metadata in collect_dynamic_outputs with more contextual metadata,
+                # so only run set_meta for fixed outputs
+                context.set_meta(dataset, file_dict, set_meta_kwds, groom_directory_content)
+            dataset.metadata.to_JSON_dict(filename_out)  # write out results of set_meta
+
+        with open(filename_results_code, "w+") as tf:
+            json.dump((True, "Metadata has been set successfully"), tf)  # setting metadata has succeeded
+    except Exception:
+        with open(filename_results_code, "w+") as tf:
+            json.dump((False, traceback.format_exc()), tf)  # setting metadata has failed somehow
+        if export_store and not object_store_update_actions and not output_collection_security_error:
+            # The output was not collected, export it in error state so it isn't left queued.
+            # A rejected output is not exported: the job is exported in error state with the
+            # security message, and Galaxy fails the job's outputs.
+            dataset.state = dataset.dataset.state = dataset.states.ERROR
+            if not metadata_params.get("link_data_only"):
+                object_store_update_actions.append(partial(reset_external_filename, dataset))
+            object_store_update_actions.append(partial(dataset.set_total_size))
+            object_store_update_actions.append(partial(export_store.add_dataset, dataset))
+    finally:
+        for action in object_store_update_actions:
+            action()
+    return set_meta_kwds
+
+
 def set_metadata_portable(
     tool_job_working_directory=None,
     object_store: ObjectStore | None = None,
@@ -335,7 +625,6 @@ def set_metadata_portable(
     # Params created before capability serialization omitted this key and
     # always loaded tool-provided metadata. Keep already-running jobs viable.
     uses_tool_provided_metadata = metadata_params.get("uses_tool_provided_metadata", True)
-    max_metadata_value_size = metadata_params.get("max_metadata_value_size") or 0
     max_discovered_files = metadata_params.get("max_discovered_files")
     outputs = metadata_params["outputs"]
 
@@ -346,18 +635,6 @@ def set_metadata_portable(
         job_working_directory=tool_job_working_directory / "working",
     )
 
-    def set_meta(new_dataset_instance, file_dict, groom_directory_content=True):
-        if not extended_metadata_collection:
-            set_meta_kwds["metadata_tmp_files_dir"] = metadata_tmp_files_dir
-        set_meta_with_tool_provided(
-            new_dataset_instance,
-            file_dict,
-            set_meta_kwds,
-            datatypes_registry,
-            max_metadata_value_size,
-            groom_directory_content=groom_directory_content,
-        )
-
     try:
         object_store = get_object_store(
             tool_job_working_directory=tool_job_working_directory, object_store=object_store
@@ -366,88 +643,27 @@ def set_metadata_portable(
         object_store = None
     if extended_metadata_collection is None:
         extended_metadata_collection = bool(object_store)
-    job_context = None
-    version_string = None
+    context = JobOutputsContext(
+        tool_job_working_directory=tool_job_working_directory,
+        metadata_params=metadata_params,
+        tool_provided_metadata=tool_provided_metadata,
+        datatypes_registry=datatypes_registry,
+        metadata_tmp_files_dir=metadata_tmp_files_dir,
+        extended_metadata_collection=extended_metadata_collection,
+        object_store=object_store,
+    )
 
     export_store = None
-    final_job_state = Job.states.OK
+    final_job_state = JobState.OK
     discovery_failed = False
     job_messages: list[AnyJobMessage] = []
     if extended_metadata_collection:
-        tool_dict = metadata_params["tool"]
-        stdio_exit_code_dicts, stdio_regex_dicts = tool_dict["stdio_exit_codes"], tool_dict["stdio_regexes"]
-        stdio_exit_codes = list(map(ToolStdioExitCode, stdio_exit_code_dicts))
-        stdio_regexes = list(map(ToolStdioRegex, stdio_regex_dicts))
-
-        outputs_directory = os.path.join(tool_job_working_directory, "outputs")
-        if not os.path.exists(outputs_directory):
-            outputs_directory = tool_job_working_directory
-        metadata_directory = os.path.join(tool_job_working_directory, "metadata")
-
-        # TODO: constants...
-        locations = [
-            (metadata_directory, "tool_"),
-            (outputs_directory, "tool_"),
-            (tool_job_working_directory, ""),
-        ]
-        for directory, prefix in locations:
-            if directory and os.path.exists(os.path.join(directory, f"{prefix}stdout")):
-                with open(os.path.join(directory, f"{prefix}stdout"), "rb") as f:
-                    tool_stdout = unicodify(f.read(MAX_STDIO_READ_BYTES), strip_null=True)
-                with open(os.path.join(directory, f"{prefix}stderr"), "rb") as f:
-                    tool_stderr = unicodify(f.read(MAX_STDIO_READ_BYTES), strip_null=True)
-                break
-        else:
-            if os.path.exists(os.path.join(tool_job_working_directory, "task_0")):
-                # We have a task splitting job
-                tool_stdout = ""
-                tool_stderr = ""
-                paths = tool_job_working_directory.glob("task_*")
-                for path in paths:
-                    with open(path / "outputs" / "tool_stdout", "rb") as f:
-                        task_stdout = unicodify(f.read(MAX_STDIO_READ_BYTES), strip_null=True)
-                        if task_stdout:
-                            tool_stdout = f"{tool_stdout}[{path.name} stdout]\n{task_stdout}\n"
-                    with open(path / "outputs" / "tool_stderr", "rb") as f:
-                        task_stderr = unicodify(f.read(MAX_STDIO_READ_BYTES), strip_null=True)
-                        if task_stderr:
-                            tool_stderr = f"{tool_stderr}[{path.name} stderr]\n{task_stderr}\n"
-            else:
-                wdc = os.listdir(tool_job_working_directory)
-                odc = os.listdir(outputs_directory)
-                if not is_celery_task:
-                    error_desc = "Failed to find tool_stdout or tool_stderr for this job, cannot collect metadata"
-                    error_extra = f"Working dir contents [{wdc}], output directory contents [{odc}]"
-                    log.warning(f"{error_desc}. {error_extra}")
-                    raise Exception(error_desc)
-                else:
-                    tool_stdout = tool_stderr = ""
-
-        job_id_tag = metadata_params["job_id_tag"]
-
-        # The current directory is not the job directory when this runs as a Celery task.
-        exit_code_file = default_exit_code_file(tool_job_working_directory, job_id_tag)
-        tool_exit_code = read_exit_code_from(exit_code_file, job_id_tag)
-
-        check_output_detected_state, tool_stdout, tool_stderr, job_messages = check_output(
-            stdio_regexes, stdio_exit_codes, tool_stdout, tool_stderr, tool_exit_code
+        tool_stdout, tool_stderr = read_tool_streams(tool_job_working_directory, is_celery_task)
+        final_job_state, tool_stdout, tool_stderr, job_messages = check_job_output(
+            tool_job_working_directory, metadata_params, tool_provided_metadata, tool_stdout, tool_stderr
         )
-        job_messages.extend(
-            runtime_environment_job_messages(
-                str(tool_job_working_directory), tool_dict.get("required_runtime_environment_variables", [])
-            )
-        )
-        if check_output_detected_state == DETECTED_JOB_STATE.OK and not tool_provided_metadata.has_failed_outputs():
-            final_job_state = Job.states.OK
-        else:
-            final_job_state = Job.states.ERROR
-
-        default_version_string_path = os.path.join("outputs", COMMAND_VERSION_FILENAME)
-        version_string_path = tool_job_working_directory / metadata_params.get(
-            "compute_version_path", default_version_string_path
-        )
-        version_string = collect_shrinked_content_from_path(version_string_path)
-        expression_context = ExpressionContext(dict(stdout=tool_stdout[:255], stderr=tool_stderr[:255]))
+        context.version_string = read_version_string(tool_job_working_directory, metadata_params)
+        context.expression_context = ExpressionContext(dict(stdout=tool_stdout[:255], stderr=tool_stderr[:255]))
 
         # Load outputs.
         export_store = store.DirectoryModelExportStore(
@@ -457,6 +673,7 @@ def set_metadata_portable(
             strip_metadata_files=False,
             serialize_jobs=True,
         )
+        context.export_store = export_store
     import_model_store = store.imported_store_for_metadata(
         tool_job_working_directory / "metadata/outputs_new", object_store=object_store
     )
@@ -479,7 +696,6 @@ def set_metadata_portable(
         job=job,
     )
 
-    output_collection_security_error = None
     try:
         unnamed_outputs = validate_unnamed_outputs(job_context)
         for output_dict in outputs.values():
@@ -487,7 +703,7 @@ def set_metadata_portable(
                 if output_path:
                     ensure_job_path_in_job_directory(output_path, tool_job_working_directory)
     except OutputCollectionSecurityError as e:
-        output_collection_security_error = e
+        context.output_collection_security_error = e
         unnamed_outputs = []
 
     if extended_metadata_collection:
@@ -509,8 +725,8 @@ def set_metadata_portable(
 
         input_ext = json.loads(metadata_params["job_params"].get("__input_ext") or '"data"')
         try:
-            if output_collection_security_error:
-                raise output_collection_security_error
+            if context.output_collection_security_error:
+                raise context.output_collection_security_error
             collect_primary_datasets(
                 job_context,
                 output_instances,
@@ -553,18 +769,10 @@ def set_metadata_portable(
         if job:
             job.set_streams(tool_stdout=tool_stdout, tool_stderr=tool_stderr, job_messages=job_messages)
             job.state = final_job_state
-            if os.path.exists(tool_script_file):
-                with open(tool_script_file) as command_fh:
-                    command_line_lines = []
-                    for i, line in enumerate(command_fh):
-                        if i == 0 and line.endswith("COMMAND_VERSION 2>&1;"):
-                            # Don't record version command as part of command line
-                            continue
-                        command_line_lines.append(line)
-                    job.command_line = "".join(command_line_lines).strip()
+            if (command_line := read_command_line(tool_script_file)) is not None:
+                job.command_line = command_line
+    context.final_job_state = final_job_state
 
-    unnamed_id_to_path = {}
-    unnamed_is_deferred = {}
     for unnamed_output_dict in unnamed_outputs:
         destination = unnamed_output_dict["destination"]
         elements = unnamed_output_dict["elements"]
@@ -573,134 +781,18 @@ def set_metadata_portable(
             for element in elements:
                 object_id = element.get("object_id")
                 if element.get("state") == "deferred":
-                    unnamed_is_deferred[object_id] = True
+                    context.unnamed_is_deferred[object_id] = True
                     continue
                 filename = element.get("filename")
                 if filename and object_id:
-                    unnamed_id_to_path[object_id] = os.path.join(job_context.job_working_directory, filename)
+                    context.unnamed_id_to_path[object_id] = os.path.join(job_context.job_working_directory, filename)
 
+    set_meta_kwds = None
     for output_name, output_dict in outputs.items():
-        dataset_instance_id = output_dict["id"]
         klass = getattr(galaxy.model, output_dict.get("model_class", "HistoryDatasetAssociation"))
-        dataset = import_model_store.sa_session.query(klass).find(dataset_instance_id)
+        dataset = import_model_store.sa_session.query(klass).find(output_dict["id"])
         assert dataset is not None
-
-        filename_kwds = tool_job_working_directory / f"metadata/metadata_kwds_{output_name}"
-        filename_out = tool_job_working_directory / f"metadata/metadata_out_{output_name}"
-        filename_results_code = tool_job_working_directory / f"metadata/metadata_results_{output_name}"
-        override_metadata = tool_job_working_directory / f"metadata/metadata_override_{output_name}"
-        dataset_filename_override = output_dict["filename_override"]
-        dataset_filename_fallback = output_dict.get("filename_fallback")
-        # Params written before this key existed are for job outputs, which are groomed.
-        groom_directory_content = output_dict.get("groom_directory_content", True)
-        # Same block as below...
-        set_meta_kwds = stringify_dictionary_keys(
-            json.load(open(filename_kwds))
-        )  # load kwds; need to ensure our keywords are not unicode
-        object_store_update_actions = []
-        job_extra_files_dir_name: str | None = None
-        try:
-            if output_collection_security_error:
-                raise output_collection_security_error
-            is_deferred = bool(unnamed_is_deferred.get(dataset_instance_id))
-            dataset.metadata_deferred = is_deferred
-            if not is_deferred:
-                external_filename = resolve_output_path(
-                    dataset,
-                    unnamed_id_to_path.get(dataset_instance_id, dataset_filename_override),
-                    dataset_filename_override,
-                    dataset_filename_fallback,
-                    tool_job_working_directory,
-                )
-                # override filename if we're dealing with outputs to working directory and dataset is not linked to
-                link_data_only = metadata_params.get("link_data_only")
-                if not link_data_only:
-                    job_extra_files_dir_name = set_output_paths(
-                        dataset, external_filename, dataset_filename_override, tool_job_working_directory, object_store
-                    )
-            file_dict = load_output_metadata(dataset, output_name, override_metadata, tool_provided_metadata)
-            if output_dict.get("validate", False):
-                set_validated_state(dataset)
-
-            if extended_metadata_collection:
-                if not object_store or not export_store:
-                    # Can't happen, but type system doesn't know
-                    raise Exception("object_store not built")
-                if not is_deferred and not link_data_only:
-                    if dataset_instance_id not in unnamed_id_to_path:
-                        object_store_update_actions.append(
-                            partial(push_if_necessary, object_store, dataset, external_filename)
-                        )
-                    object_store_update_actions.append(partial(reset_external_filename, dataset))
-                object_store_update_actions.append(partial(dataset.set_total_size))
-                object_store_update_actions.append(partial(export_store.add_dataset, dataset))
-                if dataset_instance_id not in unnamed_id_to_path and not dataset.dataset.purged:
-                    object_store_update_actions.append(
-                        partial(
-                            collect_extra_files,
-                            object_store,
-                            dataset,
-                            str(tool_job_working_directory),
-                            extra_files_dir_name=job_extra_files_dir_name,
-                        )
-                    )
-                    dataset_state = "deferred" if (is_deferred and final_job_state == "ok") else final_job_state
-                    if not dataset.state == dataset.states.ERROR:
-                        # Don't overwrite failed state (for invalid content) here
-                        dataset.state = dataset.dataset.state = dataset_state
-                    # We're going to run through set_metadata in collect_dynamic_outputs with more contextual metadata,
-                    # so only run set_meta for fixed outputs
-                    if not dataset.dataset.purged:
-                        set_meta(dataset, file_dict, groom_directory_content)
-                # TODO: merge expression_context into tool_provided_metadata so we don't have to special case this (here and in _finish_dataset)
-                meta = tool_provided_metadata.get_dataset_meta(output_name, dataset.dataset.id, dataset.dataset.uuid)
-                if meta:
-                    context = ExpressionContext(meta, expression_context)
-                else:
-                    context = expression_context
-                dataset.blurb = "done"
-                dataset.peek = "no peek"
-                dataset.info = dataset.info or ""
-                # Discovered datasets (as fetched by data fetch) keep their own info, not the job's output.
-                if not getattr(dataset, "discovered", False):
-                    if context["stdout"].strip():
-                        # Ensure white space between entries
-                        dataset.info = f"{dataset.info.rstrip()}\n{context['stdout'].strip()}"
-                    if context["stderr"].strip():
-                        # Ensure white space between entries
-                        dataset.info = f"{dataset.info.rstrip()}\n{context['stderr'].strip()}"
-                dataset.tool_version = version_string
-                if not final_job_state == Job.states.ERROR:
-                    line_count = context.get("line_count", None)
-                    dataset.set_peek(line_count=line_count)
-                for context_key in TOOL_PROVIDED_JOB_METADATA_KEYS:
-                    if context_key in context:
-                        context_value = context[context_key]
-                        setattr(dataset, context_key, context_value)
-            else:
-                if dataset_instance_id not in unnamed_id_to_path and not dataset.dataset.purged:
-                    # We're going to run through set_metadata in collect_dynamic_outputs with more contextual metadata,
-                    # so only run set_meta for fixed outputs
-                    set_meta(dataset, file_dict, groom_directory_content)
-                dataset.metadata.to_JSON_dict(filename_out)  # write out results of set_meta
-
-            with open(filename_results_code, "w+") as tf:
-                json.dump((True, "Metadata has been set successfully"), tf)  # setting metadata has succeeded
-        except Exception:
-            with open(filename_results_code, "w+") as tf:
-                json.dump((False, traceback.format_exc()), tf)  # setting metadata has failed somehow
-            if export_store and not object_store_update_actions and not output_collection_security_error:
-                # The output was not collected, export it in error state so it isn't left queued.
-                # A rejected output is not exported: the job is exported in error state with the
-                # security message, and Galaxy fails the job's outputs.
-                dataset.state = dataset.dataset.state = dataset.states.ERROR
-                if not metadata_params.get("link_data_only"):
-                    object_store_update_actions.append(partial(reset_external_filename, dataset))
-                object_store_update_actions.append(partial(dataset.set_total_size))
-                object_store_update_actions.append(partial(export_store.add_dataset, dataset))
-        finally:
-            for action in object_store_update_actions:
-                action()
+        set_meta_kwds = set_output_metadata(context, output_name, output_dict, dataset)
 
     if export_store:
         export_store.push_metadata_files()
@@ -719,6 +811,10 @@ def set_metadata_portable(
         # Galaxy discovers the galaxy.json datasets after the job and reads their metadata from the
         # rewritten galaxy.json. With extended metadata they were discovered above, and setting metadata
         # again on a placeholder dataset that is not in the object store fails for metadata files.
+        # They are set with the set_meta keyword arguments of the last output.
+        def set_meta(new_dataset_instance, file_dict):
+            context.set_meta(new_dataset_instance, file_dict, set_meta_kwds)
+
         write_job_metadata(tool_job_working_directory, job_metadata, set_meta, tool_provided_metadata)
 
 
