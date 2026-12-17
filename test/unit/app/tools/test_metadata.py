@@ -53,8 +53,9 @@ SET_METADATA_WITHOUT_MODEL = [
     sys.executable,
     "-c",
     (
-        "import sys; from galaxy.metadata.set_metadata import set_metadata_without_model; "
-        "sys.exit(0 if set_metadata_without_model() else 1)"
+        "import logging, sys; from galaxy.metadata.set_metadata import log, set_metadata_without_model; "
+        # Shows why metadata could not be set without the model.
+        "log.setLevel(logging.DEBUG); sys.exit(0 if set_metadata_without_model() else 1)"
     ),
 ]
 
@@ -492,6 +493,45 @@ class TestMetadata(TestCase, tools_support.UsesTools):
         assert self._metadata_results("out_file1")[0] == [True, "Metadata has been set successfully"]
 
     @pytest.mark.parametrize(
+        "extension,test_data",
+        [
+            ("bed", "1.bed"),
+            ("fasta", "1.fasta"),
+            ("fastqsanger", "1.fastqsanger"),
+            ("sam", "1.sam"),
+            ("tabular", "1.tabular"),
+        ],
+    )
+    def test_extended_metadata_without_model_matches_model(self, extension, test_data):
+        self._setup_extended_metadata_output(extension, test_data)
+
+        assert self._run_in_job_directory(SET_METADATA_WITHOUT_MODEL) == 0
+        without_model = self._extended_metadata_results()
+        assert without_model["results"] == [True, "Metadata has been set successfully"]
+        shutil.rmtree(os.path.join(self.job_working_directory, "metadata", "outputs_populated"))
+        assert self._run_in_job_directory([sys.executable, "metadata/set.py"], GALAXY_SET_METADATA_USE_MODEL="1") == 0
+        assert self._extended_metadata_results() == without_model
+
+    @pytest.mark.skipif(sys.version_info < (3, 15), reason="The metadata process imports lazily from Python 3.15")
+    def test_extended_metadata_does_not_import_model(self):
+        self._setup_extended_metadata_output("bed", "1.bed")
+
+        result = subprocess.run(
+            [sys.executable, "-X", "importtime", "metadata/set.py"],
+            cwd=self.job_working_directory,
+            env={**os.environ, "PYTHONPATH": os.path.abspath("lib")},
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
+        imported = {
+            line.rsplit("|", 1)[-1].strip() for line in result.stderr.splitlines() if line.startswith("import time:")
+        }
+        assert "sqlalchemy" not in imported
+        assert "galaxy.model" not in imported
+        assert self._extended_metadata_results()["results"] == [True, "Metadata has been set successfully"]
+
+    @pytest.mark.parametrize(
         "filename,remote_metadata_directory",
         [
             ("{job}/metadata/metadata_temp_file_index", None),
@@ -552,6 +592,9 @@ class TestMetadata(TestCase, tools_support.UsesTools):
         self._write_work_dir_file("1.tabular", "1\n2\n3")
         self._write_work_dir_file("2.tabular", "4\n5\n6")
         self._write_job_files()
+        # Discovering the collection's elements needs the model, and nothing is exported before it takes over.
+        assert self._run_in_job_directory(SET_METADATA_WITHOUT_MODEL) == 1
+        assert not os.path.exists(os.path.join(self.job_working_directory, "metadata", "outputs_populated"))
         self.exec_metadata_command(command)
         # Emulate job stuff here...
 
@@ -959,6 +1002,42 @@ class TestMetadata(TestCase, tools_support.UsesTools):
         self.app.model.session.commit()
         self.metadata_command({"out_file1": output_dataset})
         self._write_job_files()
+
+    def _setup_extended_metadata_output(self, extension, test_data):
+        self.app.config.metadata_strategy = "extended"
+        source_file_name = os.path.join(galaxy_directory(), "test/functional/tools/for_workflows/cat.xml")
+        self._init_tool_for_path(source_file_name)
+        output_dataset = self._create_output_dataset(extension=extension)
+        shutil.copy(os.path.join(galaxy_directory(), "test-data", test_data), output_dataset.dataset.get_file_name())
+        self.app.model.session.commit()
+        self.metadata_command({"out_file1": output_dataset})
+        self._write_job_files()
+
+    def _extended_metadata_results(self):
+        """Return the result and the model store the metadata process wrote, with metadata files by content."""
+        metadata_directory = os.path.join(self.job_working_directory, "metadata")
+        with open(os.path.join(metadata_directory, "metadata_results_out_file1")) as f:
+            results = json.load(f)
+        populated = os.path.join(metadata_directory, "outputs_populated")
+        exported = {}
+        for name in sorted(os.listdir(populated)):
+            with open(os.path.join(populated, name)) as f:
+                exported[name] = json.load(f)
+        for dataset_attrs in exported["datasets_attrs.txt"]:
+            # Galaxy does not import these for an output. Without the model they are exported as Galaxy exported them.
+            for key in ("create_time", "update_time", "hid", "history_encoded_id"):
+                dataset_attrs.pop(key, None)
+            for name, value in dataset_attrs["metadata"].items():
+                if isinstance(value, dict) and value.get("model_class") == "MetadataFile":
+                    path = self.app.object_store.get_filename(
+                        SimpleNamespace(id=None, uuid=value["uuid"], object_store_id=None),
+                        extra_dir="_metadata_files",
+                        extra_dir_at_root=True,
+                        alt_name=f"metadata_{value['uuid']}.dat",
+                    )
+                    with open(path, "rb") as f:
+                        dataset_attrs["metadata"][name] = ["MetadataFile", hashlib.sha256(f.read()).hexdigest()]
+        return {"results": results, "exported": exported}
 
     def _run_in_job_directory(self, args, **environ):
         env = {**os.environ, "PYTHONPATH": os.path.abspath("lib"), **environ}
