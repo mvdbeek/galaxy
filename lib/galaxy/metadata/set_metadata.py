@@ -41,7 +41,10 @@ from galaxy.datatypes.data import (
     Directory,
     validate,
 )
-from galaxy.datatypes.metadata import MetadataTempFile
+from galaxy.datatypes.metadata import (
+    FileParameter,
+    MetadataTempFile,
+)
 from galaxy.exceptions import MessageException
 from galaxy.job_execution.compute_environment import dataset_path_to_extra_path
 from galaxy.job_execution.output_collect import (
@@ -61,6 +64,8 @@ from galaxy.metadata import job_metadata_directory
 from galaxy.metadata.output_datasets import (
     load_output_datasets,
     OutputDataset,
+    OutputJob,
+    OutputsExportStore,
     UnsupportedOutputError,
 )
 from galaxy.model import (
@@ -87,6 +92,7 @@ from galaxy.tool_util.output_checker import (
     OutputCollectionSecurityJobMessage,
     runtime_environment_job_messages,
 )
+from galaxy.tool_util.parser.output_collection_def import DEFAULT_EXTRA_FILENAME_PATTERN
 from galaxy.tool_util.parser.stdio import (
     StdioErrorLevel,
     ToolStdioExitCode,
@@ -201,15 +207,19 @@ def get_metadata_params(tool_job_working_directory):
         raise Exception(f"Failed to find metadata/params.json from cwd [{tool_job_working_directory}]")
 
 
+def build_object_store(tool_job_working_directory) -> ObjectStore:
+    object_store_conf_path = os.path.join(tool_job_working_directory, "metadata", "object_store_conf.json")
+    with open(object_store_conf_path) as f:
+        config_dict = json.load(f)
+    assert config_dict is not None
+    # build an object store but disable any process management associated with it
+    # we're using it as a library - not as a service.
+    return build_object_store_from_config(None, config_dict=config_dict, disable_process_management=True)
+
+
 def get_object_store(tool_job_working_directory, object_store=None):
     if not object_store:
-        object_store_conf_path = os.path.join(tool_job_working_directory, "metadata", "object_store_conf.json")
-        with open(object_store_conf_path) as f:
-            config_dict = json.load(f)
-        assert config_dict is not None
-        # build an object store but disable any process management associated with it
-        # we're using it as a library - not as a service.
-        object_store = build_object_store_from_config(None, config_dict=config_dict, disable_process_management=True)
+        object_store = build_object_store(tool_job_working_directory)
     Dataset.object_store = object_store
     return object_store
 
@@ -819,31 +829,195 @@ def set_metadata_portable(
 
 
 def set_metadata_without_model() -> bool:
-    """Set metadata on the outputs of a ``directory`` metadata job without importing the model.
+    """Set metadata on the outputs of a job without importing the model.
 
     The outputs are read from the attributes Galaxy exports for the metadata process, as
     :class:`~galaxy.metadata.output_datasets.OutputDataset` objects. Importing them into the
     model would import SQLAlchemy and map the whole schema, which costs more than setting
     the metadata of most outputs.
 
-    Return ``False`` if the job needs the model, e.g. because it collects extended metadata,
-    discovers unnamed outputs, or an output already has metadata files. Also return
-    ``False`` if setting metadata fails for any output. :func:`set_metadata_portable` then
-    sets metadata again, and reports the failure as before.
+    Return ``False`` if the job needs the model, e.g. because it discovers outputs, or an
+    output already has metadata files. :func:`set_metadata_portable` then sets metadata.
+
+    In ``directory`` mode, also return ``False`` if setting metadata fails for any output, so
+    that :func:`set_metadata_portable` sets metadata again and reports the failure as before.
+    With extended metadata the outputs are moved into the object store while their metadata
+    is set, so a failure from then on is reported as :func:`set_metadata_portable` reports it.
     """
     tool_job_working_directory = Path(os.path.abspath(os.getcwd()))
-    if (tool_job_working_directory / "metadata" / "object_store_conf.json").exists():
-        # Extended metadata collection imports the outputs into the model and exports them again.
-        return False
+    if not (tool_job_working_directory / "metadata" / "object_store_conf.json").exists():
+        try:
+            _set_metadata_without_model(tool_job_working_directory)
+        except UnsupportedOutputError as e:
+            log.debug("Setting metadata with the model: %s", e)
+            return False
+        except Exception:
+            log.info("Setting metadata without the model failed, setting it with the model", exc_info=True)
+            return False
+        return True
     try:
-        _set_metadata_without_model(tool_job_working_directory)
+        job_outputs = load_extended_job_outputs(tool_job_working_directory)
     except UnsupportedOutputError as e:
         log.debug("Setting metadata with the model: %s", e)
         return False
     except Exception:
-        log.info("Setting metadata without the model failed, setting it with the model", exc_info=True)
+        log.info("Loading the outputs without the model failed, setting metadata with the model", exc_info=True)
         return False
+    job_outputs.set_metadata()
     return True
+
+
+@dataclass
+class ExtendedJobOutputs:
+    """The outputs of an extended metadata job and their job, loaded without the model."""
+
+    context: JobOutputsContext
+    outputs: dict[str, OutputDataset]
+    job: OutputJob
+    export_store: OutputsExportStore
+    tool_stdout: str
+    tool_stderr: str
+    job_messages: list[AnyJobMessage]
+
+    def set_metadata(self) -> None:
+        """Set the metadata of the outputs, store them in the object store, and export them with the job."""
+        context = self.context
+        self.job.set_streams(tool_stdout=self.tool_stdout, tool_stderr=self.tool_stderr, job_messages=self.job_messages)
+        self.job.state = context.final_job_state
+        if (command_line := read_command_line(context.tool_job_working_directory / "tool_script.sh")) is not None:
+            self.job.command_line = command_line
+        for output_name, output_dict in context.metadata_params["outputs"].items():
+            set_output_metadata(context, output_name, output_dict, self.outputs[output_name])
+        self.export_store.finalize()
+
+
+def load_extended_job_outputs(tool_job_working_directory: Path) -> ExtendedJobOutputs:
+    """Load the outputs of an extended metadata job and their job without the model.
+
+    Raise :class:`UnsupportedOutputError` if setting their metadata needs the model. Nothing in the
+    job directory or the object store has changed then, so :func:`set_metadata_portable` can set it.
+    """
+    metadata_directory = tool_job_working_directory / "metadata"
+    metadata_params = get_metadata_params(tool_job_working_directory)
+    outputs = metadata_params["outputs"]
+    tool_provided_metadata = load_job_metadata(
+        tool_job_working_directory / metadata_params["job_metadata"],
+        metadata_params.get("provided_metadata_style"),
+        uses_tool_provided_metadata=metadata_params.get("uses_tool_provided_metadata", True),
+        job_working_directory=tool_job_working_directory / "working",
+    )
+    _ensure_nothing_to_discover(tool_job_working_directory, metadata_params, tool_provided_metadata)
+    try:
+        for output_dict in outputs.values():
+            for output_path in (output_dict["filename_override"], output_dict.get("filename_fallback")):
+                if output_path:
+                    ensure_job_path_in_job_directory(output_path, tool_job_working_directory)
+    except OutputCollectionSecurityError as e:
+        # set_metadata_portable fails the job's outputs with a job message.
+        raise UnsupportedOutputError(str(e)) from e
+
+    metadata_tmp_files_dir = job_metadata_directory(tool_job_working_directory)
+    # As set_metadata_portable sets it in the job.
+    MetadataTempFile.tmp_dir = metadata_tmp_files_dir
+    datatypes_registry = load_datatypes_registry(tool_job_working_directory / metadata_params["datatypes_config"])
+    object_store = build_object_store(tool_job_working_directory)
+    with open(metadata_directory / "outputs_new" / "datasets_attrs.txt") as f:
+        datasets_attrs = json.load(f)
+    output_datasets = load_output_datasets(datasets_attrs, outputs, datatypes_registry, object_store)
+    for output_name, dataset in output_datasets.items():
+        _ensure_supported_output(output_name, outputs[output_name], dataset, tool_provided_metadata)
+    with open(metadata_directory / "outputs_new" / "jobs_attrs.txt") as f:
+        jobs_attrs = json.load(f)
+    if len(jobs_attrs) != 1:
+        raise UnsupportedOutputError(f"Expected the attributes of one job, found {len(jobs_attrs)}")
+    with open(metadata_directory / "outputs_new" / "collections_attrs.txt") as f:
+        collections_attrs = json.load(f)
+    job = OutputJob(jobs_attrs[0], datasets_attrs, collections_attrs)
+
+    tool_stdout, tool_stderr = read_tool_streams(tool_job_working_directory, is_celery_task=False)
+    final_job_state, tool_stdout, tool_stderr, job_messages = check_job_output(
+        tool_job_working_directory, metadata_params, tool_provided_metadata, tool_stdout, tool_stderr
+    )
+    export_store = OutputsExportStore(str(metadata_directory / "outputs_populated"), job)
+    context = JobOutputsContext(
+        tool_job_working_directory=tool_job_working_directory,
+        metadata_params=metadata_params,
+        tool_provided_metadata=tool_provided_metadata,
+        datatypes_registry=datatypes_registry,
+        metadata_tmp_files_dir=metadata_tmp_files_dir,
+        extended_metadata_collection=True,
+        object_store=object_store,
+        export_store=export_store,
+        final_job_state=final_job_state,
+        expression_context=ExpressionContext(dict(stdout=tool_stdout[:255], stderr=tool_stderr[:255])),
+        version_string=read_version_string(tool_job_working_directory, metadata_params),
+    )
+    return ExtendedJobOutputs(context, output_datasets, job, export_store, tool_stdout, tool_stderr, job_messages)
+
+
+def _ensure_nothing_to_discover(
+    tool_job_working_directory: Path, metadata_params: dict[str, Any], tool_provided_metadata: BaseToolProvidedMetadata
+) -> None:
+    """Raise :class:`UnsupportedOutputError` if the job may have written outputs to discover.
+
+    Discovered outputs become new datasets and collection elements, which needs the model.
+    """
+    if tool_provided_metadata.get_unnamed_outputs():
+        raise UnsupportedOutputError("The job provided outputs the tool does not declare")
+    tool_dict = metadata_params["tool"]
+    working_directory = tool_job_working_directory / "working"
+    for output_name in metadata_params["outputs"]:
+        output_def = tool_dict["outputs"].get(output_name)
+        if output_def is None:
+            # Outputs the tool does not declare, such as collection elements, discover by the default pattern.
+            discovers_by_default_pattern = True
+        else:
+            discover_datasets = output_def.get("discover_datasets") or []
+            if not all(_is_default_dataset_collector(description) for description in discover_datasets):
+                raise UnsupportedOutputError(f"Output {output_name} discovers datasets")
+            # The outputs of legacy tools discover by the default pattern.
+            discovers_by_default_pattern = bool(discover_datasets)
+        if (
+            discovers_by_default_pattern
+            and os.path.isdir(working_directory)
+            and any(name.startswith("primary_") for name in os.listdir(working_directory))
+        ):
+            # The default pattern matches primary_<id>_<designation>_... in the working directory.
+            raise UnsupportedOutputError(f"Output {output_name} may discover datasets in the working directory")
+    for collection_name in metadata_params["output_collections"]:
+        collection_def = tool_dict["output_collections"].get(collection_name)
+        if collection_def and collection_def["structure"].get("discover_datasets"):
+            raise UnsupportedOutputError(f"Output collection {collection_name} discovers its elements")
+
+
+def _is_default_dataset_collector(description: dict[str, Any]) -> bool:
+    return (
+        description.get("discover_via") == "pattern"
+        and description.get("pattern") == DEFAULT_EXTRA_FILENAME_PATTERN
+        and not description.get("directory")
+        and not description.get("recurse")
+    )
+
+
+def _ensure_supported_output(
+    output_name: str,
+    output_dict: dict[str, Any],
+    dataset: OutputDataset,
+    tool_provided_metadata: BaseToolProvidedMetadata,
+) -> None:
+    """Raise :class:`UnsupportedOutputError` if setting the metadata of the output needs the model."""
+    if output_dict.get("model_class", "HistoryDatasetAssociation") != "HistoryDatasetAssociation":
+        raise UnsupportedOutputError(f"Output {output_name} is not a history dataset")
+    file_dict = tool_provided_metadata.get_dataset_meta(output_name, dataset.dataset.id, dataset.dataset.uuid)
+    extension = file_dict.get("ext", dataset.extension)
+    if extension == "_sniff_":
+        raise UnsupportedOutputError(f"The datatype of output {output_name} is sniffed")
+    datatype = dataset.datatypes_registry.get_datatype_by_extension_or_default(extension)
+    if datatype.composite_type:
+        raise UnsupportedOutputError(f"Output {output_name} is a composite dataset")
+    if any(isinstance(spec.param, FileParameter) for spec in datatype.metadata_spec.values()):
+        # Metadata files are model objects.
+        raise UnsupportedOutputError(f"Output {output_name} may have metadata files")
 
 
 def _set_metadata_without_model(tool_job_working_directory: Path) -> None:
