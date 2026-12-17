@@ -19,6 +19,7 @@ import sys
 import traceback
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 try:
     from pulsar.client.staging import COMMAND_VERSION_FILENAME
@@ -33,6 +34,7 @@ from galaxy.datatypes.data import (
     Directory,
     validate,
 )
+from galaxy.datatypes.metadata import MetadataTempFile
 from galaxy.exceptions import MessageException
 from galaxy.job_execution.compute_environment import dataset_path_to_extra_path
 from galaxy.job_execution.output_collect import (
@@ -47,6 +49,11 @@ from galaxy.job_execution.output_collect import (
 )
 from galaxy.job_execution.setup import TOOL_PROVIDED_JOB_METADATA_KEYS
 from galaxy.metadata import job_metadata_directory
+from galaxy.metadata.output_datasets import (
+    load_output_datasets,
+    OutputDataset,
+    UnsupportedOutputError,
+)
 from galaxy.model import (
     Dataset,
     DatasetInstance,
@@ -55,14 +62,8 @@ from galaxy.model import (
     JobOutputNameTooLongError,
     store,
 )
-from galaxy.model.metadata import MetadataTempFile
 from galaxy.model.store import SessionlessContext
-from galaxy.model.store.discover import (
-    ensure_job_path_in_job_directory,
-    ensure_path_in_directory,
-    MaxDiscoveredFilesExceededError,
-    OutputCollectionSecurityError,
-)
+from galaxy.model.store.discover import MaxDiscoveredFilesExceededError
 from galaxy.objectstore import (
     build_object_store_from_config,
     ObjectStore,
@@ -94,6 +95,11 @@ from galaxy.util import (
     unicodify,
 )
 from galaxy.util.expressions import ExpressionContext
+from galaxy.util.job_output_paths import (
+    ensure_job_path_in_job_directory,
+    ensure_path_in_directory,
+    OutputCollectionSecurityError,
+)
 
 logging.basicConfig()
 log = logging.getLogger(__name__)
@@ -196,6 +202,114 @@ def get_object_store(tool_job_working_directory, object_store=None):
         object_store = build_object_store_from_config(None, config_dict=config_dict, disable_process_management=True)
     Dataset.object_store = object_store
     return object_store
+
+
+def resolve_output_path(
+    dataset,
+    external_filename: str,
+    dataset_filename_override: str,
+    dataset_filename_fallback: str | None,
+    tool_job_working_directory: Path,
+) -> str:
+    """Return the path of the file the job wrote for ``dataset``.
+
+    ``external_filename`` may be a glob pattern. An output the job did not write is marked purged.
+    """
+    if dataset_filename_fallback and not os.path.exists(external_filename):
+        # Same as the from_work_dir copy in the job script: unless exactly
+        # one file matches, keep what the tool wrote to the output path.
+        matches = glob.glob(external_filename)
+        if len(matches) != 1:
+            if matches:
+                log.warning(
+                    "%s files matched by output glob '%s', using '%s'",
+                    len(matches),
+                    external_filename,
+                    dataset_filename_fallback,
+                )
+            external_filename = dataset_filename_fallback
+    if not os.path.exists(external_filename):
+        matches = glob.glob(external_filename)
+        if matches:
+            assert len(matches) == 1, f"{len(matches)} file(s) matched by output glob '{external_filename}'"
+            external_filename = matches[0]
+            assert safe_contains(
+                tool_job_working_directory, external_filename
+            ), f"Cannot collect output '{external_filename}' from outside of working directory"
+            created_from_basename = os.path.relpath(
+                external_filename, os.path.join(tool_job_working_directory, "working")
+            )
+            dataset.dataset.created_from_basename = created_from_basename
+        elif os.path.exists(dataset_path_to_extra_path(external_filename)):
+            # Only output is extra files dir, but no primary output file, that's fine,
+            # but make sure we create an empty primary output file. It's a little
+            # weird to do this, but it does indicate that there's nothing wrong with the file,
+            # as opposed to perhaps a storage issue.
+            with open(external_filename, "wb"):
+                pass
+        elif not os.path.exists(dataset_filename_override):
+            # purged output ?
+            dataset.purged = True
+            dataset.dataset.purged = True
+            # Galaxy doesn't import purged from this export, it keeps its own flag.
+            # Without a final state an output that is really missing would stay queued.
+            dataset.state = dataset.dataset.state = dataset.states.ERROR
+        else:
+            raise Exception(f"Output file '{external_filename}' not found")
+    return external_filename
+
+
+def set_output_paths(
+    dataset,
+    external_filename: str,
+    dataset_filename_override: str,
+    tool_job_working_directory: Path,
+    object_store: ObjectStore | None,
+) -> str | None:
+    """Point ``dataset`` at the file and the extra files the job wrote.
+
+    Return the name of the extra files directory in the job directory, if the job wrote one.
+    """
+    # Only set external filename if we're dealing with files in job working directory.
+    # Fixes link_data_only uploads
+    dataset.dataset.external_filename = external_filename
+    # We derive extra_files_dir_name from external_filename, because OutputsToWorkingDirectoryPathRewriter
+    # always rewrites the path to include the uuid, even if store_by is set to id, and the extra files
+    # rewrite is derived from the dataset path (since https://github.com/galaxyproject/galaxy/pull/16541).
+    extra_files_dir_name = os.path.basename(dataset_path_to_extra_path(external_filename))
+    # TODO: all extra file outputs should be stored in outputs, but keep fallback for running jobs. Remove in 23.2.
+    for output_location in ("outputs", "working"):
+        files_path = os.path.abspath(os.path.join(tool_job_working_directory, output_location, extra_files_dir_name))
+        if os.path.exists(files_path):
+            dataset.dataset.external_extra_files_path = files_path
+            return extra_files_dir_name
+    # extra files dir didn't exist in working or outputs directory
+    if dataset_filename_override and not object_store:
+        # not extended metadata (so no object store) and outputs_to_working_directory off
+        dataset.dataset.external_extra_files_path = os.path.join(
+            os.path.dirname(dataset_filename_override), extra_files_dir_name
+        )
+    return None
+
+
+def load_output_metadata(
+    dataset, output_name: str, override_metadata_path: StrPath, tool_provided_metadata: BaseToolProvidedMetadata
+) -> dict[str, Any]:
+    """Apply the extension and the metadata files the job provided for ``dataset``.
+
+    Return the metadata the tool provided for the output.
+    """
+    file_dict = tool_provided_metadata.get_dataset_meta(output_name, dataset.dataset.id, dataset.dataset.uuid)
+    if "ext" in file_dict:
+        dataset.extension = file_dict["ext"]
+    # Metadata FileParameter types may not be writable on a cluster node, and are therefore temporarily substituted with MetadataTempFiles
+    with open(override_metadata_path) as f:
+        override_metadata = json.load(f)
+    for metadata_name, metadata_file_override in override_metadata:
+        if MetadataTempFile.is_JSONified_value(metadata_file_override):
+            metadata_file_override = MetadataTempFile.from_JSON(metadata_file_override)
+        setattr(dataset.metadata, metadata_name, metadata_file_override)
+    return file_dict
 
 
 def set_metadata_portable(
@@ -489,84 +603,20 @@ def set_metadata_portable(
             is_deferred = bool(unnamed_is_deferred.get(dataset_instance_id))
             dataset.metadata_deferred = is_deferred
             if not is_deferred:
-                external_filename = unnamed_id_to_path.get(dataset_instance_id, dataset_filename_override)
-                if dataset_filename_fallback and not os.path.exists(external_filename):
-                    # Same as the from_work_dir copy in the job script: unless exactly
-                    # one file matches, keep what the tool wrote to the output path.
-                    matches = glob.glob(external_filename)
-                    if len(matches) != 1:
-                        if matches:
-                            log.warning(
-                                "%s files matched by output glob '%s', using '%s'",
-                                len(matches),
-                                external_filename,
-                                dataset_filename_fallback,
-                            )
-                        external_filename = dataset_filename_fallback
-                if not os.path.exists(external_filename):
-                    matches = glob.glob(external_filename)
-                    if matches:
-                        assert len(matches) == 1, f"{len(matches)} file(s) matched by output glob '{external_filename}'"
-                        external_filename = matches[0]
-                        assert safe_contains(
-                            tool_job_working_directory, external_filename
-                        ), f"Cannot collect output '{external_filename}' from outside of working directory"
-                        created_from_basename = os.path.relpath(
-                            external_filename, os.path.join(tool_job_working_directory, "working")
-                        )
-                        dataset.dataset.created_from_basename = created_from_basename
-                    elif os.path.exists(dataset_path_to_extra_path(external_filename)):
-                        # Only output is extra files dir, but no primary output file, that's fine,
-                        # but make sure we create an empty primary output file. It's a little
-                        # weird to do this, but it does indicate that there's nothing wrong with the file,
-                        # as opposed to perhaps a storage issue.
-                        with open(external_filename, "wb"):
-                            pass
-                    elif not os.path.exists(dataset_filename_override):
-                        # purged output ?
-                        dataset.purged = True
-                        dataset.dataset.purged = True
-                        # Galaxy doesn't import purged from this export, it keeps its own flag.
-                        # Without a final state an output that is really missing would stay queued.
-                        dataset.state = dataset.dataset.state = dataset.states.ERROR
-                    else:
-                        raise Exception(f"Output file '{external_filename}' not found")
-
+                external_filename = resolve_output_path(
+                    dataset,
+                    unnamed_id_to_path.get(dataset_instance_id, dataset_filename_override),
+                    dataset_filename_override,
+                    dataset_filename_fallback,
+                    tool_job_working_directory,
+                )
                 # override filename if we're dealing with outputs to working directory and dataset is not linked to
                 link_data_only = metadata_params.get("link_data_only")
                 if not link_data_only:
-                    # Only set external filename if we're dealing with files in job working directory.
-                    # Fixes link_data_only uploads
-                    dataset.dataset.external_filename = external_filename
-                    # We derive extra_files_dir_name from external_filename, because OutputsToWorkingDirectoryPathRewriter
-                    # always rewrites the path to include the uuid, even if store_by is set to id, and the extra files
-                    # rewrite is derived from the dataset path (since https://github.com/galaxyproject/galaxy/pull/16541).
-                    extra_files_dir_name = os.path.basename(dataset_path_to_extra_path(external_filename))
-                    # TODO: all extra file outputs should be stored in outputs, but keep fallback for running jobs. Remove in 23.2.
-                    for output_location in ("outputs", "working"):
-                        files_path = os.path.abspath(
-                            os.path.join(tool_job_working_directory, output_location, extra_files_dir_name)
-                        )
-                        if os.path.exists(files_path):
-                            dataset.dataset.external_extra_files_path = files_path
-                            job_extra_files_dir_name = extra_files_dir_name
-                            break
-                    else:
-                        # extra files dir didn't exist in working or outputs directory
-                        if dataset_filename_override and not object_store:
-                            # not extended metadata (so no object store) and outputs_to_working_directory off
-                            dataset.dataset.external_extra_files_path = os.path.join(
-                                os.path.dirname(dataset_filename_override), extra_files_dir_name
-                            )
-            file_dict = tool_provided_metadata.get_dataset_meta(output_name, dataset.dataset.id, dataset.dataset.uuid)
-            if "ext" in file_dict:
-                dataset.extension = file_dict["ext"]
-            # Metadata FileParameter types may not be writable on a cluster node, and are therefore temporarily substituted with MetadataTempFiles
-            override_metadata = json.load(open(override_metadata))
-            for metadata_name, metadata_file_override in override_metadata:
-                if MetadataTempFile.is_JSONified_value(metadata_file_override):
-                    metadata_file_override = MetadataTempFile.from_JSON(metadata_file_override)
-                setattr(dataset.metadata, metadata_name, metadata_file_override)
+                    job_extra_files_dir_name = set_output_paths(
+                        dataset, external_filename, dataset_filename_override, tool_job_working_directory, object_store
+                    )
+            file_dict = load_output_metadata(dataset, output_name, override_metadata, tool_provided_metadata)
             if output_dict.get("validate", False):
                 set_validated_state(dataset)
 
@@ -670,7 +720,106 @@ def set_metadata_portable(
         write_job_metadata(tool_job_working_directory, job_metadata, set_meta, tool_provided_metadata)
 
 
+def set_metadata_without_model() -> bool:
+    """Set metadata on the outputs of a ``directory`` metadata job without importing the model.
+
+    The outputs are read from the attributes Galaxy exports for the metadata process, as
+    :class:`~galaxy.metadata.output_datasets.OutputDataset` objects. Importing them into the
+    model would import SQLAlchemy and map the whole schema, which costs more than setting
+    the metadata of most outputs.
+
+    Return ``False`` if the job needs the model, e.g. because it collects extended metadata,
+    discovers unnamed outputs, or an output already has metadata files. Also return
+    ``False`` if setting metadata fails for any output. :func:`set_metadata_portable` then
+    sets metadata again, and reports the failure as before.
+    """
+    tool_job_working_directory = Path(os.path.abspath(os.getcwd()))
+    if (tool_job_working_directory / "metadata" / "object_store_conf.json").exists():
+        # Extended metadata collection imports the outputs into the model and exports them again.
+        return False
+    try:
+        _set_metadata_without_model(tool_job_working_directory)
+    except UnsupportedOutputError as e:
+        log.debug("Setting metadata with the model: %s", e)
+        return False
+    except Exception:
+        log.info("Setting metadata without the model failed, setting it with the model", exc_info=True)
+        return False
+    return True
+
+
+def _set_metadata_without_model(tool_job_working_directory: Path) -> None:
+    metadata_directory = tool_job_working_directory / "metadata"
+    metadata_params = get_metadata_params(tool_job_working_directory)
+    outputs = metadata_params["outputs"]
+    tool_provided_metadata = load_job_metadata(
+        tool_job_working_directory / metadata_params["job_metadata"],
+        metadata_params.get("provided_metadata_style"),
+        uses_tool_provided_metadata=metadata_params.get("uses_tool_provided_metadata", True),
+        job_working_directory=tool_job_working_directory / "working",
+    )
+    if tool_provided_metadata.get_unnamed_outputs() or any(
+        True for _ in tool_provided_metadata.get_new_datasets_for_metadata_collection()
+    ):
+        raise UnsupportedOutputError("The job provided datasets that are not among its outputs")
+    for output_dict in outputs.values():
+        for output_path in (output_dict["filename_override"], output_dict.get("filename_fallback")):
+            if output_path:
+                ensure_job_path_in_job_directory(output_path, tool_job_working_directory)
+
+    metadata_tmp_files_dir = job_metadata_directory(tool_job_working_directory)
+    # Legacy handling for datatypes that don't pass metadata_tmp_files_dir from set_meta kwargs
+    # to MetadataTempFile constructor. Remove if we ever remove TS datatypes.
+    MetadataTempFile.tmp_dir = metadata_tmp_files_dir
+    datatypes_registry = load_datatypes_registry(tool_job_working_directory / metadata_params["datatypes_config"])
+    with open(metadata_directory / "outputs_new" / "datasets_attrs.txt") as f:
+        datasets_attrs = json.load(f)
+    output_datasets: dict[str, OutputDataset] = load_output_datasets(datasets_attrs, outputs, datatypes_registry)
+    max_metadata_value_size = metadata_params.get("max_metadata_value_size") or 0
+
+    for output_name, output_dict in outputs.items():
+        dataset = output_datasets[output_name]
+        with open(metadata_directory / f"metadata_kwds_{output_name}") as f:
+            set_meta_kwds = stringify_dictionary_keys(json.load(f))
+        set_meta_kwds["metadata_tmp_files_dir"] = metadata_tmp_files_dir
+        dataset_filename_override = output_dict["filename_override"]
+        external_filename = resolve_output_path(
+            dataset,
+            dataset_filename_override,
+            dataset_filename_override,
+            output_dict.get("filename_fallback"),
+            tool_job_working_directory,
+        )
+        if not metadata_params.get("link_data_only"):
+            set_output_paths(dataset, external_filename, dataset_filename_override, tool_job_working_directory, None)
+        file_dict = load_output_metadata(
+            dataset, output_name, metadata_directory / f"metadata_override_{output_name}", tool_provided_metadata
+        )
+        if output_dict.get("validate", False):
+            set_validated_state(dataset)
+        if not dataset.dataset.purged:
+            set_meta_with_tool_provided(
+                dataset,
+                file_dict,
+                set_meta_kwds,
+                datatypes_registry,
+                max_metadata_value_size,
+                groom_directory_content=output_dict.get("groom_directory_content", True),
+            )
+        dataset.metadata.to_JSON_dict(metadata_directory / f"metadata_out_{output_name}")
+        with open(metadata_directory / f"metadata_results_{output_name}", "w+") as tf:
+            json.dump((True, "Metadata has been set successfully"), tf)
+    # The model path rewrites the job's galaxy.json after setting metadata on the datasets it provides.
+    tool_provided_metadata.rewrite()
+
+
 def validate_and_load_datatypes_config(datatypes_config):
+    datatypes_registry = load_datatypes_registry(datatypes_config)
+    galaxy.model.set_datatypes_registry(datatypes_registry)
+    return datatypes_registry
+
+
+def load_datatypes_registry(datatypes_config) -> galaxy.datatypes.registry.Registry:
     galaxy_root = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir, os.pardir, os.pardir))
 
     if not os.path.exists(datatypes_config):
@@ -690,7 +839,6 @@ def validate_and_load_datatypes_config(datatypes_config):
         use_converters=False,
         use_display_applications=False,
     )
-    galaxy.model.set_datatypes_registry(datatypes_registry)
     return datatypes_registry
 
 

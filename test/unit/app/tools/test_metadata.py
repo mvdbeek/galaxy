@@ -1,7 +1,9 @@
+import hashlib
 import json
 import os
 import shutil
 import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -9,8 +11,13 @@ from sqlalchemy import select
 
 from galaxy import model
 from galaxy.app_unittest_utils import tools_support
+from galaxy.datatypes.registry import example_datatype_registry_for_sample
 from galaxy.job_execution.datasets import DatasetPath
 from galaxy.metadata import get_metadata_compute_strategy
+from galaxy.metadata.output_datasets import (
+    load_output_datasets,
+    UnsupportedOutputError,
+)
 from galaxy.metadata.set_metadata import load_job_metadata
 from galaxy.model.metadata import (
     MetadataTempFile,
@@ -42,6 +49,14 @@ from galaxy.util import (
 from galaxy.util.unittest import TestCase
 
 REMOTE_METADATA_DIRECTORY = "/remote/job/metadata"
+SET_METADATA_WITHOUT_MODEL = [
+    sys.executable,
+    "-c",
+    (
+        "import sys; from galaxy.metadata.set_metadata import set_metadata_without_model; "
+        "sys.exit(0 if set_metadata_without_model() else 1)"
+    ),
+]
 
 
 class MissingRemoteCachingObjectStore(CachingConcreteObjectStore):
@@ -72,6 +87,55 @@ class MissingRemoteCachingObjectStore(CachingConcreteObjectStore):
 
     def _delete_remote_all(self, rel_path):
         return True
+
+
+OUTPUTS = {"out_file1": {"id": 2, "model_class": "HistoryDatasetAssociation"}}
+
+
+def _output_dataset_attrs(**attrs):
+    dataset_attrs = {
+        "id": 2,
+        "model_class": "HistoryDatasetAssociation",
+        "name": "out",
+        "extension": "tabular",
+        "info": None,
+        "blurb": "queued",
+        "peek": None,
+        "designation": "out_file1",
+        "visible": True,
+        "metadata": {"dbkey": "hg19"},
+        "dataset": {"id": 3, "state": "queued", "uuid": "b11f02c0-b6b4-4bc1-bfb7-b70f1e9db029", "purged": True},
+    }
+    dataset_attrs.update(attrs)
+    return {k: v for k, v in dataset_attrs.items() if v is not ...}
+
+
+def test_load_output_datasets():
+    datatypes_registry = example_datatype_registry_for_sample()
+    output_datasets = load_output_datasets([_output_dataset_attrs()], OUTPUTS, datatypes_registry)
+
+    dataset = output_datasets["out_file1"]
+    assert dataset.datatype is datatypes_registry.get_datatype_by_extension("tabular")
+    assert dataset.dbkey == "hg19"
+    assert dataset.state == "queued"
+    assert dataset.dataset.id == 3
+    assert dataset.dataset.uuid == "b11f02c0-b6b4-4bc1-bfb7-b70f1e9db029"
+    # Like the model store import, which does not import purged.
+    assert not dataset.dataset.purged
+
+
+@pytest.mark.parametrize(
+    "attrs",
+    [
+        {"model_class": "LibraryDatasetDatasetAssociation"},
+        {"dataset": ...},
+        {"metadata": None, "metadata_deferred": True},
+        {"metadata": {"dbkey": "?", "bam_index": {"model_class": "MetadataFile", "uuid": "b11f02c0"}}},
+    ],
+)
+def test_load_output_datasets_needs_model(attrs):
+    with pytest.raises(UnsupportedOutputError):
+        load_output_datasets([_output_dataset_attrs(**attrs)], OUTPUTS, example_datatype_registry_for_sample())
 
 
 def test_extended_metadata_rejects_metadata_file_symlink_outside_working_directory(
@@ -367,6 +431,8 @@ class TestMetadata(TestCase, tools_support.UsesTools):
         self.app.model.session.commit()
         command = self.metadata_command({"out_file1": output_dataset})
         self._write_job_files()
+        # The output already has a metadata file, setting metadata needs the model.
+        assert self._run_in_job_directory(SET_METADATA_WITHOUT_MODEL) == 1
         self.exec_metadata_command(command)
         assert self.metadata_compute_strategy
         assert self.metadata_compute_strategy.external_metadata_set_successfully(
@@ -385,6 +451,45 @@ class TestMetadata(TestCase, tools_support.UsesTools):
 
         with open(output_dataset.metadata.bam_index.get_file_name(), "rb") as f:
             assert f.read(4) == b"BAI\x01"
+
+    @pytest.mark.parametrize(
+        "extension,test_data",
+        [
+            ("bam", "1.bam"),
+            ("bed", "1.bed"),
+            ("fasta", "1.fasta"),
+            ("fastqsanger", "1.fastqsanger"),
+            ("sam", "1.sam"),
+            ("tabular", "1.tabular"),
+        ],
+    )
+    def test_directory_metadata_without_model_matches_model(self, extension, test_data):
+        self._setup_directory_metadata_output(extension, test_data)
+
+        assert self._run_in_job_directory(SET_METADATA_WITHOUT_MODEL) == 0
+        without_model = self._metadata_results("out_file1")
+        assert without_model[0] == [True, "Metadata has been set successfully"]
+        assert self._run_in_job_directory([sys.executable, "metadata/set.py"], GALAXY_SET_METADATA_USE_MODEL="1") == 0
+        assert self._metadata_results("out_file1") == without_model
+
+    @pytest.mark.skipif(sys.version_info < (3, 15), reason="The metadata process imports lazily from Python 3.15")
+    def test_directory_metadata_does_not_import_model(self):
+        self._setup_directory_metadata_output("bam", "1.bam")
+
+        result = subprocess.run(
+            [sys.executable, "-X", "importtime", "metadata/set.py"],
+            cwd=self.job_working_directory,
+            env={**os.environ, "PYTHONPATH": os.path.abspath("lib")},
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
+        imported = {
+            line.rsplit("|", 1)[-1].strip() for line in result.stderr.splitlines() if line.startswith("import time:")
+        }
+        assert "sqlalchemy" not in imported
+        assert "galaxy.model" not in imported
+        assert self._metadata_results("out_file1")[0] == [True, "Metadata has been set successfully"]
 
     @pytest.mark.parametrize(
         "filename,remote_metadata_directory",
@@ -844,6 +949,33 @@ class TestMetadata(TestCase, tools_support.UsesTools):
             working_directory=self.job_working_directory,
             remote_metadata_directory=remote_metadata_directory,
         )
+
+    def _setup_directory_metadata_output(self, extension, test_data):
+        self.app.config.metadata_strategy = "directory"
+        source_file_name = os.path.join(galaxy_directory(), "test/functional/tools/for_workflows/cat.xml")
+        self._init_tool_for_path(source_file_name)
+        output_dataset = self._create_output_dataset(extension=extension)
+        shutil.copy(os.path.join(galaxy_directory(), "test-data", test_data), output_dataset.dataset.get_file_name())
+        self.app.model.session.commit()
+        self.metadata_command({"out_file1": output_dataset})
+        self._write_job_files()
+
+    def _run_in_job_directory(self, args, **environ):
+        env = {**os.environ, "PYTHONPATH": os.path.abspath("lib"), **environ}
+        return subprocess.run(args, cwd=self.job_working_directory, env=env).returncode
+
+    def _metadata_results(self, output_name):
+        """Return the result and the metadata the metadata process wrote, with metadata files by content."""
+        metadata_directory = os.path.join(self.job_working_directory, "metadata")
+        with open(os.path.join(metadata_directory, f"metadata_results_{output_name}")) as f:
+            results = json.load(f)
+        with open(os.path.join(metadata_directory, f"metadata_out_{output_name}")) as f:
+            metadata = json.load(f)
+        for name, value in metadata.items():
+            if MetadataTempFile.is_JSONified_value(value):
+                with open(value["filename"], "rb") as f:
+                    metadata[name] = ["MetadataTempFile", hashlib.sha256(f.read()).hexdigest(), value["kwds"]]
+        return results, metadata
 
     def _write_file(self, path, contents):
         safe_makedirs(os.path.dirname(path))
