@@ -7,7 +7,7 @@ import time
 import psutil
 from sqlalchemy import select
 
-from galaxy.job_execution.output_collect import default_exit_code_file
+from galaxy.job_execution.output_files import default_exit_code_file
 from galaxy.job_execution.setup import JobWorkingDirectory
 from galaxy.model import Job
 from galaxy_test.base.populators import DatasetPopulator

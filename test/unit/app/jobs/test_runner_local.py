@@ -14,7 +14,7 @@ import pytest
 from galaxy import job_metrics
 from galaxy.app_unittest_utils.job_runner_support import MockJobWrapper
 from galaxy.app_unittest_utils.tools_support import UsesTools
-from galaxy.job_execution.output_collect import default_exit_code_file
+from galaxy.job_execution.output_files import default_exit_code_file
 from galaxy.jobs import MinimalJobWrapper
 from galaxy.jobs.runners import local
 from galaxy.util.unittest import TestCase

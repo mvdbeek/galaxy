@@ -84,7 +84,7 @@ def handle_outputs(job_directory: str | None = None):
     with open(cwl_metadata_params_path) as f:
         cwl_metadata_params = json.load(f)
     job_id_tag = cwl_metadata_params["job_id_tag"]
-    from galaxy.job_execution.output_collect import (
+    from galaxy.job_execution.output_files import (
         default_exit_code_file,
         read_exit_code_from,
     )

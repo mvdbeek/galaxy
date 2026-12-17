@@ -12,7 +12,7 @@ from typing import (
 )
 
 from galaxy import model
-from galaxy.job_execution.output_collect import default_exit_code_file
+from galaxy.job_execution.output_files import default_exit_code_file
 from galaxy.jobs.runners import (
     AsynchronousJobRunner,
     AsynchronousJobState,

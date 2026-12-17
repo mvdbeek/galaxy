@@ -39,15 +39,17 @@ from galaxy.exceptions import MessageException
 from galaxy.job_execution.compute_environment import dataset_path_to_extra_path
 from galaxy.job_execution.output_collect import (
     collect_dynamic_outputs,
-    collect_extra_files,
     collect_primary_datasets,
-    collect_shrinked_content_from_path,
-    default_exit_code_file,
-    read_exit_code_from,
     SessionlessJobContext,
     validate_unnamed_outputs,
 )
-from galaxy.job_execution.setup import TOOL_PROVIDED_JOB_METADATA_KEYS
+from galaxy.job_execution.output_files import (
+    collect_extra_files,
+    collect_shrinked_content_from_path,
+    default_exit_code_file,
+    read_exit_code_from,
+    TOOL_PROVIDED_JOB_METADATA_KEYS,
+)
 from galaxy.metadata import job_metadata_directory
 from galaxy.metadata.output_datasets import (
     load_output_datasets,
