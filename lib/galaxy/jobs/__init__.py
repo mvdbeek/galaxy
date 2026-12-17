@@ -70,18 +70,20 @@ from galaxy.job_execution.compute_environment import (
 )
 from galaxy.job_execution.datasets import DatasetPath
 from galaxy.job_execution.output_collect import (
-    collect_extra_files,
-    collect_shrinked_content_from_path,
     escape_preserving_wildcards,
     PermissionProvider,
     rejected_work_dir_outputs_file,
+)
+from galaxy.job_execution.output_files import (
+    collect_extra_files,
+    collect_shrinked_content_from_path,
+    TOOL_PROVIDED_JOB_METADATA_KEYS,
 )
 from galaxy.job_execution.setup import (
     ensure_configs_directory,
     JobIO,
     JobWorkingDirectory,
     TOOL_PROVIDED_JOB_METADATA_FILE,
-    TOOL_PROVIDED_JOB_METADATA_KEYS,
     validate_working_directory_path,
 )
 from galaxy.jobs.environment import (
@@ -1180,7 +1182,7 @@ class MinimalJobWrapper(HasResourceParameters):
         self.version_command_line = None
         self._dependency_shell_commands = None
         # Tool versioning variables
-        self.version_string = ""
+        self.version_string: str | None = ""
         self.__galaxy_lib_dir = None
         # If the job has an object_store_id ensure working directory is setup, otherwise
         # wait for that to be assigned before configuring it. Either way the working

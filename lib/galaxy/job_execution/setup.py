@@ -37,9 +37,6 @@ from galaxy.util.dictifiable import UsesDictVisibleKeys
 from galaxy.util.path import StrPath
 
 TOOL_PROVIDED_JOB_METADATA_FILE = "galaxy.json"
-TOOL_PROVIDED_JOB_METADATA_KEYS = ["name", "info", "dbkey", "created_from_basename"]
-
-
 OutputHdasAndType = dict[str, tuple[DatasetInstance, DatasetPath]]
 OutputPaths = list[DatasetPath]
 

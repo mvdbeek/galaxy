@@ -36,7 +36,7 @@ from galaxy.exceptions import (
     ConfigurationError,
     InsufficientPermissionsException,
 )
-from galaxy.job_execution.output_collect import (
+from galaxy.job_execution.output_files import (
     default_exit_code_file,
     read_exit_code_from,
 )

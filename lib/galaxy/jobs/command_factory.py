@@ -13,10 +13,10 @@ from os.path import (
 
 from galaxy import util
 from galaxy.job_execution.output_collect import (
-    default_exit_code_file,
     escape_preserving_wildcards,
     rejected_work_dir_outputs_file,
 )
+from galaxy.job_execution.output_files import default_exit_code_file
 from galaxy.jobs.runners.util.job_script import (
     INTEGRITY_INJECTION,
     ScriptIntegrityChecks,
