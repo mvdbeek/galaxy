@@ -495,6 +495,7 @@ class TestMetadata(TestCase, tools_support.UsesTools):
     @pytest.mark.parametrize(
         "extension,test_data",
         [
+            ("bam", "1.bam"),
             ("bed", "1.bed"),
             ("fasta", "1.fasta"),
             ("fastqsanger", "1.fastqsanger"),
@@ -514,7 +515,7 @@ class TestMetadata(TestCase, tools_support.UsesTools):
 
     @pytest.mark.skipif(sys.version_info < (3, 15), reason="The metadata process imports lazily from Python 3.15")
     def test_extended_metadata_does_not_import_model(self):
-        self._setup_extended_metadata_output("bed", "1.bed")
+        self._setup_extended_metadata_output("bam", "1.bam")
 
         result = subprocess.run(
             [sys.executable, "-X", "importtime", "metadata/set.py"],

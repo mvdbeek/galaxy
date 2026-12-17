@@ -20,7 +20,10 @@ from typing import (
     TYPE_CHECKING,
 )
 
-from galaxy.datatypes.metadata import UnmappedMetadataCollection
+from galaxy.datatypes.metadata import (
+    UnmappedMetadataCollection,
+    UnmappedMetadataFile,
+)
 from galaxy.schema.states import (
     DatasetState,
     JobState,
@@ -346,7 +349,10 @@ class OutputDataset:
             "blurb": self.blurb,
             "peek": self.peek,
             "extension": self.extension,
-            "metadata": dict(self.metadata.items()),
+            "metadata": {
+                name: value.serialize() if isinstance(value, UnmappedMetadataFile) else value
+                for name, value in self.metadata.items()
+            },
             "designation": self.designation,
             "deleted": self.deleted,
             "visible": self.visible,
@@ -467,6 +473,13 @@ class OutputsExportStore:
 
     def add_dataset(self, dataset: OutputDataset) -> None:
         self.included_datasets[id(dataset)] = dataset
+
+    def push_metadata_files(self) -> None:
+        for dataset in self.included_datasets.values():
+            for metadata_element in dataset.metadata.values():
+                if isinstance(metadata_element, UnmappedMetadataFile):
+                    # The file is already at its object store path.
+                    metadata_element.update_from_file(None)
 
     def finalize(self) -> None:
         datasets_attrs = [dataset.serialize() for dataset in self.included_datasets.values()]
