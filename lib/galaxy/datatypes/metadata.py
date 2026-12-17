@@ -136,6 +136,9 @@ class MetadataCollection(Mapping):
     def _object_session(self, item):
         return self._session if self._session else object_session(item)
 
+    def _flag_modified(self) -> None:
+        flag_modified(self.parent, "_metadata")
+
     def __iter__(self) -> Iterator[Any]:
         yield from self.spec.keys()
 
@@ -189,7 +192,7 @@ class MetadataCollection(Mapping):
                 self.parent._metadata[name] = self.spec[name].unwrap(value)
             else:
                 self.parent._metadata[name] = value
-            flag_modified(self.parent, "_metadata")
+            self._flag_modified()
 
     def remove_key(self, name):
         if name in self.parent._metadata:
@@ -298,7 +301,7 @@ class MetadataCollection(Mapping):
             dataset.validated_state = JSONified_dict["__validated_state__"]
         if "__validated_state_message__" in JSONified_dict:
             dataset.validated_state_message = JSONified_dict["__validated_state_message__"]
-        flag_modified(dataset, "_metadata")
+        self._flag_modified()
 
     def to_JSON_dict(self, filename=None):
         meta_dict = {}
@@ -325,6 +328,21 @@ class MetadataCollection(Mapping):
         # cannot pickle a weakref item (self._parent), when
         # data._metadata_collection is None, it will be recreated on demand
         return None
+
+
+class UnmappedMetadataCollection(MetadataCollection):
+    """The metadata of a dataset that is not a model object.
+
+    The metadata process sets metadata on such datasets, so that it does not have to
+    import the model and SQLAlchemy. There is no session to look metadata files up
+    in, and no model attribute to flag as modified.
+    """
+
+    def _object_session(self, item):
+        return self._session
+
+    def _flag_modified(self) -> None:
+        pass
 
 
 class MetadataSpecCollection(OrderedDict):
@@ -666,10 +684,11 @@ class FileParameter(MetadataParameter):
         return form_builder.TextField(self.spec.name, value=str(value.id))
 
     def wrap(self, value, session):
-        if value is None:
-            return None
+        # Checked first, so that metadata temp files do not need the model.
+        if value is None or isinstance(value, MetadataTempFile):
+            return value
         metadata_file_class = _metadata_file_class()
-        if isinstance(value, metadata_file_class) or isinstance(value, MetadataTempFile):
+        if isinstance(value, metadata_file_class):
             return value
         if isinstance(value, int):
             return session.get(metadata_file_class, value)
@@ -727,6 +746,8 @@ class FileParameter(MetadataParameter):
 
     @classmethod
     def marshal(cls, value):
+        if value is None or isinstance(value, MetadataTempFile):
+            return value
         if isinstance(value, _metadata_file_class()):
             # We want to push value.id to the database, but need to skip this when no session is available,
             # as in extended_metadata mode, so there we just accept MetadataFile.
@@ -766,10 +787,10 @@ class FileParameter(MetadataParameter):
         """
         Turns a value read from a metadata into its value to be pushed directly into the external dict.
         """
-        if isinstance(value, _metadata_file_class()):
-            value = value.id
-        elif isinstance(value, MetadataTempFile):
+        if isinstance(value, MetadataTempFile):
             value = MetadataTempFile.to_JSON(value)
+        elif value is not None and isinstance(value, _metadata_file_class()):
+            value = value.id
         return value
 
     def new_file(self, dataset=None, metadata_tmp_files_dir=None, **kwds):
@@ -850,6 +871,7 @@ __all__ = (
     "Statement",
     "MetadataElement",
     "MetadataCollection",
+    "UnmappedMetadataCollection",
     "MetadataSpecCollection",
     "MetadataParameter",
     "MetadataElementSpec",
