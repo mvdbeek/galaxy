@@ -5680,13 +5680,7 @@ DescribesHash = DatasetSourceHash | DatasetHash
 def datatype_for_extension(extension, datatypes_registry=None) -> "Data":
     if datatypes_registry is None:
         datatypes_registry = _get_datatypes_registry()
-    if not extension or extension == "auto" or extension == "_sniff_":
-        extension = "data"
-    ret = datatypes_registry.get_datatype_by_extension(extension)
-    if ret is None:
-        log.warning(f"Datatype class not found for extension '{extension}'")
-        return datatypes_registry.get_datatype_by_extension("data")
-    return ret
+    return datatypes_registry.get_datatype_by_extension_or_default(extension)
 
 
 class DatasetInstance(RepresentById, UsesCreateAndUpdateTime, _HasTable):
