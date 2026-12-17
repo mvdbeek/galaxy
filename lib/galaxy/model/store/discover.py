@@ -14,7 +14,6 @@ from collections.abc import (
     Iterable,
 )
 from decimal import Decimal
-from pathlib import Path
 from typing import (
     Any,
     NamedTuple,
@@ -24,7 +23,6 @@ from typing import (
 )
 
 import galaxy.model
-from galaxy import util
 from galaxy.datatypes import sniff
 from galaxy.datatypes.data import Directory
 from galaxy.exceptions import RequestParameterInvalidException
@@ -43,9 +41,17 @@ from galaxy.objectstore import (
 from galaxy.util import (
     chunk_iterable,
     ExecutionTimer,
-    StrPath,
 )
 from galaxy.util.hash_util import HASH_NAME_MAP
+from galaxy.util.job_output_paths import (  # noqa: F401 - re-exported for existing importers
+    ensure_job_path_in_job_directory,
+    ensure_path_in_directory,
+    ExternalOutputPathNotAllowedError,
+    InvalidDiscoveredFilePathError,
+    OutputCollectionSecurityError,
+    safe_path_from_directory,
+    UntrustedToolProvidedMetadataError,
+)
 
 if TYPE_CHECKING:
     from sqlalchemy.orm.scoping import scoped_session
@@ -73,38 +79,7 @@ class MaxDiscoveredFilesExceededError(ValueError):
     pass
 
 
-class OutputCollectionSecurityError(ValueError):
-    """Raised when job-provided output metadata crosses a collection trust boundary."""
-
-
-class InvalidDiscoveredFilePathError(OutputCollectionSecurityError):
-    def __init__(self):
-        super().__init__("Job output refers to a file outside its allowed working directory.")
-
-
-class UntrustedToolProvidedMetadataError(OutputCollectionSecurityError):
-    def __init__(self):
-        super().__init__("This tool is not permitted to create unnamed outputs.")
-
-
-class ExternalOutputPathNotAllowedError(OutputCollectionSecurityError):
-    def __init__(self):
-        super().__init__("This tool is not permitted to collect output files from outside its working directory.")
-
-
 CollectorT = Union["DatasetCollector", "ToolMetadataDatasetCollector"]
-
-
-def ensure_path_in_directory(path: StrPath, directory: StrPath) -> StrPath:
-    if not util.in_directory(path, directory):
-        raise InvalidDiscoveredFilePathError()
-    return path
-
-
-def safe_path_from_directory(path: StrPath, directory: StrPath) -> str:
-    joined = os.path.join(directory, path)
-    ensure_path_in_directory(joined, directory)
-    return joined
 
 
 def resolve_discovered_extension(ext: str, path: str | None) -> str:
@@ -117,20 +92,6 @@ def resolve_discovered_extension(ext: str, path: str | None) -> str:
     if ext == "_infer_from_file_name_":
         return _get_datatypes_registry().get_datatype_from_filename(os.path.basename(path)).file_ext
     return ext
-
-
-def ensure_job_path_in_job_directory(path: StrPath, job_directory: StrPath) -> None:
-    """Reject ``path`` if it is located in ``job_directory`` but resolves to a location outside of it.
-
-    Paths located elsewhere, e.g. object store paths of outputs written there directly, are not checked.
-    Symbolic links above ``job_directory`` are trusted, links below it are not.
-    """
-    real_job_directory = os.path.realpath(job_directory)
-    absolute_path = Path(os.path.abspath(path))
-    if os.path.lexists(absolute_path) and any(
-        os.path.realpath(parent) == real_job_directory for parent in absolute_path.parents
-    ):
-        ensure_path_in_directory(absolute_path, real_job_directory)
 
 
 class ModelPersistenceContext(metaclass=abc.ABCMeta):

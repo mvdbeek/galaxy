@@ -667,6 +667,20 @@ class Registry:
         """Returns a datatype object based on an extension"""
         return self.datatypes_by_extension.get(ext, None)
 
+    def get_datatype_by_extension_or_default(self, ext: str | None) -> "Data":
+        """Return the datatype of a dataset with extension ``ext``, or ``data`` if it has no registered datatype.
+
+        Placeholder extensions (empty, ``auto`` and ``_sniff_``) are ``data`` too.
+        """
+        if not ext or ext == "auto" or ext == "_sniff_":
+            ext = "data"
+        datatype = self.get_datatype_by_extension(ext)
+        if datatype is None:
+            self.log.warning(f"Datatype class not found for extension '{ext}'")
+            datatype = self.get_datatype_by_extension("data")
+            assert datatype is not None
+        return datatype
+
     def sniff_directory(self, path: str) -> str:
         """Detect the datatype of the extra-files directory at ``path``.
 

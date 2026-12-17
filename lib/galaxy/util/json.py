@@ -2,6 +2,7 @@ import copy
 import json
 import logging
 import math
+import numbers
 import random
 import string
 from collections.abc import (
@@ -14,6 +15,7 @@ from decimal import Decimal
 from . import unicodify
 
 __all__ = (
+    "SafeJsonEncoder",
     "restore_inf_nan",
     "safe_dumps",
     "validate_jsonrpc_request",
@@ -26,6 +28,20 @@ log = logging.getLogger(__name__)
 
 to_json_string = json.dumps
 from_json_string = json.loads
+
+
+class SafeJsonEncoder(json.JSONEncoder):
+    """Encode numpy integers and bytes too, e.g. values that datatypes compute for metadata."""
+
+    def default(self, obj):
+        # numpy integers register as numbers.Integral, but are not int subclasses.
+        # numpy.float64 is a float subclass, which json encodes without calling default().
+        if isinstance(obj, numbers.Integral):
+            return int(obj)
+        elif isinstance(obj, bytes):
+            return unicodify(obj)
+        # Let the base class default method raise the TypeError
+        return json.JSONEncoder.default(self, obj)
 
 
 def swap_inf_nan(val):
