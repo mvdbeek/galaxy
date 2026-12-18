@@ -41,6 +41,7 @@ class DatasetFiles:
     uuid: UUID | str | None
     state: str | None
     purged: bool | None
+    object_store_id: str | None
     external_filename: str | None
     _extra_files_path: str | None
     file_size: Decimal | None
@@ -203,3 +204,89 @@ class DatasetFiles:
     def has_data(self) -> bool:
         """Detects whether there is any data"""
         return not self.is_new and self.get_size() > 0
+
+
+# Metadata files are stored next to the datasets, at the root of the object store.
+METADATA_FILES_DIR = "_metadata_files"
+
+
+class MetadataFileLocation:
+    """Locate a metadata file of a dataset in the dataset's object store, and write it there.
+
+    ``galaxy.model.MetadataFile`` inherits it. A metadata file is named by the attribute its
+    dataset's object store stores datasets by, ``metadata_<id>.dat`` or ``metadata_<uuid>.dat``.
+    """
+
+    id: int | None
+    uuid: UUID | str | None
+    object_store_id: str | None
+
+    @property
+    def dataset(self) -> DatasetFiles | None:
+        """The dataset whose metadata this is."""
+        raise NotImplementedError()
+
+    def flush(self) -> None:
+        """Give the metadata file an id, which an object store that stores by id names it by."""
+        raise NotImplementedError("A metadata file without an id must be stored by uuid")
+
+    def _file_name_without_dataset(self) -> str:
+        """The file name of a metadata file that is not attached to a dataset in an object store."""
+        raise AssertionError("A metadata file must be attached to a dataset in an object store")
+
+    def _object_store_and_alt_name(self) -> tuple["BaseObjectStore", str]:
+        dataset = self.dataset
+        assert dataset is not None
+        if self.object_store_id is None:
+            self.object_store_id = dataset.object_store_id
+        object_store = dataset.object_store
+        assert object_store is not None
+        store_by = object_store.get_store_by(dataset)
+        if store_by == "id" and self.id is None:
+            self.flush()
+        identifier = getattr(self, store_by)
+        return object_store, f"metadata_{identifier}.dat"
+
+    def object_store_path_kwargs(self) -> dict[str, Any]:
+        """Locate this file in its dataset's object store: pass these with `self` to the store."""
+        _, alt_name = self._object_store_and_alt_name()
+        return dict(extra_dir=METADATA_FILES_DIR, extra_dir_at_root=True, alt_name=alt_name)
+
+    def update_from_file(self, file_name: str | None) -> None:
+        if not self.dataset:
+            raise Exception("Attempted to write MetadataFile, but no DatasetAssociation set")
+        if not self.dataset.purged:
+            object_store, alt_name = self._object_store_and_alt_name()
+            if file_name is None:
+                # The file is already at its object store path. Without a cache sync this is a path lookup.
+                file_name = object_store.get_filename(
+                    self, extra_dir=METADATA_FILES_DIR, extra_dir_at_root=True, alt_name=alt_name, sync_cache=False
+                )
+            # create=True makes the object if it is missing. Asking for the file name first would check for
+            # it twice more, and on a caching object store download the object this call replaces.
+            object_store.update_from_file(
+                self,
+                file_name=file_name,
+                create=True,
+                extra_dir=METADATA_FILES_DIR,
+                extra_dir_at_root=True,
+                alt_name=alt_name,
+            )
+
+    def get_file_name(self, sync_cache: bool = True, auth: "ObjectStoreAuth | None" = None) -> str:
+        # Ensure the directory structure and the metadata file object exist
+        try:
+            object_store, alt_name = self._object_store_and_alt_name()
+            if not object_store.exists(self, extra_dir=METADATA_FILES_DIR, extra_dir_at_root=True, alt_name=alt_name):
+                object_store.create(self, extra_dir=METADATA_FILES_DIR, extra_dir_at_root=True, alt_name=alt_name)
+            path: str = object_store.get_filename(
+                self,
+                extra_dir=METADATA_FILES_DIR,
+                extra_dir_at_root=True,
+                alt_name=alt_name,
+                sync_cache=sync_cache,
+                auth=auth,
+            )
+            return path
+        except (AssertionError, AttributeError):
+            return self._file_name_without_dataset()

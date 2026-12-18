@@ -197,7 +197,10 @@ from galaxy.objectstore import (
     ObjectStoreAuth,
     USER_OBJECTS_SCHEME,
 )
-from galaxy.objectstore.dataset_files import DatasetFiles
+from galaxy.objectstore.dataset_files import (
+    DatasetFiles,
+    MetadataFileLocation,
+)
 from galaxy.objectstore.templates import (
     ObjectStoreConfiguration,
     ObjectStoreTemplate,
@@ -11719,7 +11722,7 @@ class WorkflowInvocationStepOutputDatasetCollectionAssociation(Base, Dictifiable
     dict_collection_visible_keys = ["id", "workflow_invocation_step_id", "dataset_collection_id", "output_name"]
 
 
-class MetadataFile(Base, StorableObject, Serializable):
+class MetadataFile(Base, StorableObject, Serializable, MetadataFileLocation):
     __tablename__ = "metadata_file"
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -11748,41 +11751,6 @@ class MetadataFile(Base, StorableObject, Serializable):
     def dataset(self) -> Dataset | None:
         da = self.history_dataset or self.library_dataset
         return da.dataset if da is not None else None
-
-    def update_from_file(self, file_name: str | None):
-        if not self.dataset:
-            raise Exception("Attempted to write MetadataFile, but no DatasetAssociation set")
-        if not self.dataset.purged:
-            object_store, alt_name = self._object_store_and_alt_name()
-            if file_name is None:
-                # The file is already at its object store path. Without a cache sync this is a path lookup.
-                file_name = object_store.get_filename(
-                    self, extra_dir="_metadata_files", extra_dir_at_root=True, alt_name=alt_name, sync_cache=False
-                )
-            # create=True makes the object if it is missing. Asking for the file name first would check for
-            # it twice more, and on a caching object store download the object this call replaces.
-            object_store.update_from_file(
-                self,
-                file_name=file_name,
-                create=True,
-                extra_dir="_metadata_files",
-                extra_dir_at_root=True,
-                alt_name=alt_name,
-            )
-
-    def _object_store_and_alt_name(self) -> tuple["BaseObjectStore", str]:
-        da = self.history_dataset or self.library_dataset
-        assert da is not None
-        assert da.dataset is not None
-        if self.object_store_id is None:
-            self.object_store_id = da.dataset.object_store_id
-        object_store = da.dataset.object_store
-        assert object_store is not None
-        store_by = object_store.get_store_by(da.dataset)
-        if store_by == "id" and self.id is None:
-            self.flush()  # type: ignore[unreachable]
-        identifier = getattr(self, store_by)
-        return object_store, f"metadata_{identifier}.dat"
 
     def purge(self, auth: ObjectStoreAuth | None = None) -> None:
         """Remove this metadata file from the object store and mark it purged.
@@ -11828,41 +11796,19 @@ class MetadataFile(Base, StorableObject, Serializable):
             log.exception("Unable to remove the file of metadata file %s", self.id)
             self.deleted, self.purged = previous_flags
 
-    def object_store_path_kwargs(self) -> dict[str, Any]:
-        """Locate this file in its dataset's object store: pass these with `self` to the store."""
-        _, alt_name = self._object_store_and_alt_name()
-        return dict(extra_dir="_metadata_files", extra_dir_at_root=True, alt_name=alt_name)
-
-    def get_file_name(self, sync_cache: bool = True, auth: ObjectStoreAuth | None = None) -> str:
-        # Ensure the directory structure and the metadata file object exist
+    def _file_name_without_dataset(self) -> str:
+        assert self.id is not None, "ID must be set before MetadataFile used without an HDA/LDDA (commit the object)"
+        # In case we're not working with the history_dataset
+        path = os.path.join(Dataset.file_path, "_metadata_files", *directory_hash_id(self.id))
+        # Create directory if it does not exist
         try:
-            object_store, alt_name = self._object_store_and_alt_name()
-            if not object_store.exists(self, extra_dir="_metadata_files", extra_dir_at_root=True, alt_name=alt_name):
-                object_store.create(self, extra_dir="_metadata_files", extra_dir_at_root=True, alt_name=alt_name)
-            path = object_store.get_filename(
-                self,
-                extra_dir="_metadata_files",
-                extra_dir_at_root=True,
-                alt_name=alt_name,
-                sync_cache=sync_cache,
-                auth=auth,
-            )
-            return path
-        except (AssertionError, AttributeError):
-            assert (
-                self.id is not None
-            ), "ID must be set before MetadataFile used without an HDA/LDDA (commit the object)"
-            # In case we're not working with the history_dataset
-            path = os.path.join(Dataset.file_path, "_metadata_files", *directory_hash_id(self.id))
-            # Create directory if it does not exist
-            try:
-                os.makedirs(path)
-            except OSError as e:
-                # File Exists is okay, otherwise reraise
-                if e.errno != errno.EEXIST:
-                    raise
-            # Return filename inside hashed directory
-            return os.path.abspath(os.path.join(path, f"metadata_{self.id}.dat"))
+            os.makedirs(path)
+        except OSError as e:
+            # File Exists is okay, otherwise reraise
+            if e.errno != errno.EEXIST:
+                raise
+        # Return filename inside hashed directory
+        return os.path.abspath(os.path.join(path, f"metadata_{self.id}.dat"))
 
     def _serialize(self, id_encoder, serialization_options):
         as_dict = dict_for(self)
