@@ -7,7 +7,6 @@ from collections import deque
 from itertools import chain
 from sys import getsizeof
 
-import numpy
 import sqlalchemy
 from sqlalchemy.ext.mutable import Mutable
 from sqlalchemy.inspection import inspect
@@ -23,20 +22,9 @@ from galaxy.util import (
     unicodify,
 )
 from galaxy.util.aliaspickler import AliasPickleModule
+from galaxy.util.json import SafeJsonEncoder
 
 log = logging.getLogger(__name__)
-
-
-class SafeJsonEncoder(json.JSONEncoder):
-    def default(self, obj):
-        if isinstance(obj, numpy.int_):
-            return int(obj)
-        elif isinstance(obj, numpy.float64):
-            return float(obj)
-        elif isinstance(obj, bytes):
-            return unicodify(obj)
-        # Let the base class default method raise the TypeError
-        return json.JSONEncoder.default(self, obj)
 
 
 json_encoder = SafeJsonEncoder(sort_keys=True)
