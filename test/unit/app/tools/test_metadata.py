@@ -464,6 +464,7 @@ class TestMetadata(TestCase, tools_support.UsesTools):
         with open(output_dataset.metadata.bam_index.get_file_name(), "rb") as f:
             assert f.read(4) == b"BAI\x01"
 
+    @pytest.mark.parametrize("metadata_strategy", ["directory", "extended"])
     @pytest.mark.parametrize(
         "extension,test_data",
         [
@@ -475,50 +476,14 @@ class TestMetadata(TestCase, tools_support.UsesTools):
             ("tabular", "1.tabular"),
         ],
     )
-    def test_directory_metadata_without_model_matches_model(self, extension, test_data):
-        self._setup_directory_metadata_output(extension, test_data)
-
-        assert self._compare_metadata_paths() == []
-        assert self._metadata_result("out_file1") == [True, "Metadata has been set successfully"]
-
-    @pytest.mark.skipif(sys.version_info < (3, 15), reason="The metadata process imports lazily from Python 3.15")
-    def test_directory_metadata_does_not_import_model(self):
-        self._setup_directory_metadata_output("bam", "1.bam")
-
-        result = subprocess.run(
-            [sys.executable, "-X", "importtime", "metadata/set.py"],
-            cwd=self.job_working_directory,
-            env={**os.environ, "PYTHONPATH": os.path.abspath("lib")},
-            capture_output=True,
-            text=True,
-        )
-        assert result.returncode == 0, result.stderr
-        imported = {
-            line.rsplit("|", 1)[-1].strip() for line in result.stderr.splitlines() if line.startswith("import time:")
-        }
-        assert "sqlalchemy" not in imported
-        assert "galaxy.model" not in imported
-        assert self._metadata_result("out_file1") == [True, "Metadata has been set successfully"]
-
-    @pytest.mark.parametrize(
-        "extension,test_data",
-        [
-            ("bam", "1.bam"),
-            ("bed", "1.bed"),
-            ("fasta", "1.fasta"),
-            ("fastqsanger", "1.fastqsanger"),
-            ("sam", "1.sam"),
-            ("tabular", "1.tabular"),
-        ],
-    )
-    def test_extended_metadata_without_model_matches_model(self, extension, test_data):
-        self._setup_extended_metadata_output(extension, test_data)
+    def test_metadata_without_model_matches_model(self, metadata_strategy, extension, test_data):
+        self._setup_metadata_output(metadata_strategy, extension, test_data)
 
         assert self._compare_metadata_paths() == []
         assert self._metadata_result("out_file1") == [True, "Metadata has been set successfully"]
 
     def test_metadata_paths_comparison_reports_differences(self):
-        self._setup_extended_metadata_output("tabular", "1.tabular")
+        self._setup_metadata_output("extended", "tabular", "1.tabular")
         file_size = os.path.getsize(os.path.join(galaxy_directory(), "test-data", "1.tabular"))
 
         differences = self._compare_metadata_paths(SET_METADATA_WITH_WRONG_FILE_SIZE)
@@ -531,8 +496,9 @@ class TestMetadata(TestCase, tools_support.UsesTools):
         ]
 
     @pytest.mark.skipif(sys.version_info < (3, 15), reason="The metadata process imports lazily from Python 3.15")
-    def test_extended_metadata_does_not_import_model(self):
-        self._setup_extended_metadata_output("bam", "1.bam")
+    @pytest.mark.parametrize("metadata_strategy", ["directory", "extended"])
+    def test_metadata_does_not_import_model(self, metadata_strategy):
+        self._setup_metadata_output(metadata_strategy, "bam", "1.bam")
 
         result = subprocess.run(
             [sys.executable, "-X", "importtime", "metadata/set.py"],
@@ -1011,18 +977,8 @@ class TestMetadata(TestCase, tools_support.UsesTools):
             remote_metadata_directory=remote_metadata_directory,
         )
 
-    def _setup_directory_metadata_output(self, extension, test_data):
-        self.app.config.metadata_strategy = "directory"
-        source_file_name = os.path.join(galaxy_directory(), "test/functional/tools/for_workflows/cat.xml")
-        self._init_tool_for_path(source_file_name)
-        output_dataset = self._create_output_dataset(extension=extension)
-        shutil.copy(os.path.join(galaxy_directory(), "test-data", test_data), output_dataset.dataset.get_file_name())
-        self.app.model.session.commit()
-        self.metadata_command({"out_file1": output_dataset})
-        self._write_job_files()
-
-    def _setup_extended_metadata_output(self, extension, test_data):
-        self.app.config.metadata_strategy = "extended"
+    def _setup_metadata_output(self, metadata_strategy, extension, test_data):
+        self.app.config.metadata_strategy = metadata_strategy
         source_file_name = os.path.join(galaxy_directory(), "test/functional/tools/for_workflows/cat.xml")
         self._init_tool_for_path(source_file_name)
         output_dataset = self._create_output_dataset(extension=extension)
