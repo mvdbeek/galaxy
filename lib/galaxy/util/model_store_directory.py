@@ -81,6 +81,23 @@ class ModelStoreDirectory:
         self.write(ATTRS_FILENAME_EXPORT, {"galaxy_export_version": GALAXY_EXPORT_VERSION})
 
 
+class DatasetEditAttrs(TypedDict, total=False):
+    """The attributes of the dataset of a dataset instance a job edits."""
+
+    id: int
+    # Galaxy sets these as DatasetAttributeImportModel reads them.
+    state: str | None
+    external_filename: str | None
+    file_size: int | None
+    object_store_id: str | None
+    total_size: int | None
+    created_from_basename: str | None
+    uuid: str | None
+    # Galaxy attaches these to the dataset.
+    hashes: list[dict[str, Any]]
+    sources: list[dict[str, Any]]
+
+
 class DatasetInstanceEditAttrs(TypedDict, total=False):
     """The attributes of a dataset instance a job edits."""
 
@@ -99,8 +116,7 @@ class DatasetInstanceEditAttrs(TypedDict, total=False):
     validated_state_message: str | None
     # Galaxy only applies a request to show the output, and only if the job failed.
     visible: bool | None
-    # The attributes of the dataset, see DatasetAttributeImportModel.
-    dataset: dict[str, Any]
+    dataset: DatasetEditAttrs
 
 
 # The attributes of a dataset instance that Galaxy sets as the job reports them.
