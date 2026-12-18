@@ -1,4 +1,3 @@
-import hashlib
 import json
 import os
 import shutil
@@ -14,6 +13,7 @@ from galaxy.app_unittest_utils import tools_support
 from galaxy.datatypes.registry import example_datatype_registry_for_sample
 from galaxy.job_execution.datasets import DatasetPath
 from galaxy.metadata import get_metadata_compute_strategy
+from galaxy.metadata.compare_paths import COMPARISON_FILENAME
 from galaxy.metadata.output_datasets import (
     load_output_datasets,
     UnsupportedOutputError,
@@ -56,6 +56,17 @@ SET_METADATA_WITHOUT_MODEL = [
         "import logging, sys; from galaxy.metadata.set_metadata import log, set_metadata_without_model; "
         # Shows why metadata could not be set without the model.
         "log.setLevel(logging.DEBUG); sys.exit(0 if set_metadata_without_model() else 1)"
+    ),
+]
+SET_METADATA_WITH_WRONG_FILE_SIZE = [
+    sys.executable,
+    "-c",
+    (
+        "import galaxy.job_execution.set_metadata as entry_point; "
+        "from galaxy.metadata.output_datasets import OutputDatasetFile; "
+        "serialize = OutputDatasetFile.serialize; "
+        "OutputDatasetFile.serialize = lambda self: {**serialize(self), 'file_size': 1}; "
+        "entry_point.set_metadata()"
     ),
 ]
 
@@ -467,11 +478,8 @@ class TestMetadata(TestCase, tools_support.UsesTools):
     def test_directory_metadata_without_model_matches_model(self, extension, test_data):
         self._setup_directory_metadata_output(extension, test_data)
 
-        assert self._run_in_job_directory(SET_METADATA_WITHOUT_MODEL) == 0
-        without_model = self._metadata_results("out_file1")
-        assert without_model[0] == [True, "Metadata has been set successfully"]
-        assert self._run_in_job_directory([sys.executable, "metadata/set.py"], GALAXY_SET_METADATA_USE_MODEL="1") == 0
-        assert self._metadata_results("out_file1") == without_model
+        assert self._compare_metadata_paths() == []
+        assert self._metadata_result("out_file1") == [True, "Metadata has been set successfully"]
 
     @pytest.mark.skipif(sys.version_info < (3, 15), reason="The metadata process imports lazily from Python 3.15")
     def test_directory_metadata_does_not_import_model(self):
@@ -490,7 +498,7 @@ class TestMetadata(TestCase, tools_support.UsesTools):
         }
         assert "sqlalchemy" not in imported
         assert "galaxy.model" not in imported
-        assert self._metadata_results("out_file1")[0] == [True, "Metadata has been set successfully"]
+        assert self._metadata_result("out_file1") == [True, "Metadata has been set successfully"]
 
     @pytest.mark.parametrize(
         "extension,test_data",
@@ -506,12 +514,21 @@ class TestMetadata(TestCase, tools_support.UsesTools):
     def test_extended_metadata_without_model_matches_model(self, extension, test_data):
         self._setup_extended_metadata_output(extension, test_data)
 
-        assert self._run_in_job_directory(SET_METADATA_WITHOUT_MODEL) == 0
-        without_model = self._extended_metadata_results()
-        assert without_model["results"] == [True, "Metadata has been set successfully"]
-        shutil.rmtree(os.path.join(self.job_working_directory, "metadata", "outputs_populated"))
-        assert self._run_in_job_directory([sys.executable, "metadata/set.py"], GALAXY_SET_METADATA_USE_MODEL="1") == 0
-        assert self._extended_metadata_results() == without_model
+        assert self._compare_metadata_paths() == []
+        assert self._metadata_result("out_file1") == [True, "Metadata has been set successfully"]
+
+    def test_metadata_paths_comparison_reports_differences(self):
+        self._setup_extended_metadata_output("tabular", "1.tabular")
+        file_size = os.path.getsize(os.path.join(galaxy_directory(), "test-data", "1.tabular"))
+
+        differences = self._compare_metadata_paths(SET_METADATA_WITH_WRONG_FILE_SIZE)
+        assert differences == [
+            {
+                "name": "outputs_populated/datasets_attrs.txt[0]/dataset/file_size",
+                "with_model": file_size,
+                "without_model": 1,
+            }
+        ]
 
     @pytest.mark.skipif(sys.version_info < (3, 15), reason="The metadata process imports lazily from Python 3.15")
     def test_extended_metadata_does_not_import_model(self):
@@ -530,7 +547,7 @@ class TestMetadata(TestCase, tools_support.UsesTools):
         }
         assert "sqlalchemy" not in imported
         assert "galaxy.model" not in imported
-        assert self._extended_metadata_results()["results"] == [True, "Metadata has been set successfully"]
+        assert self._metadata_result("out_file1") == [True, "Metadata has been set successfully"]
 
     @pytest.mark.parametrize(
         "filename,remote_metadata_directory",
@@ -1014,48 +1031,21 @@ class TestMetadata(TestCase, tools_support.UsesTools):
         self.metadata_command({"out_file1": output_dataset})
         self._write_job_files()
 
-    def _extended_metadata_results(self):
-        """Return the result and the model store the metadata process wrote, with metadata files by content."""
-        metadata_directory = os.path.join(self.job_working_directory, "metadata")
-        with open(os.path.join(metadata_directory, "metadata_results_out_file1")) as f:
-            results = json.load(f)
-        populated = os.path.join(metadata_directory, "outputs_populated")
-        exported = {}
-        for name in sorted(os.listdir(populated)):
-            with open(os.path.join(populated, name)) as f:
-                exported[name] = json.load(f)
-        for dataset_attrs in exported["datasets_attrs.txt"]:
-            # Galaxy does not import these for an output. Without the model they are exported as Galaxy exported them.
-            for key in ("create_time", "update_time", "hid", "history_encoded_id"):
-                dataset_attrs.pop(key, None)
-            for name, value in dataset_attrs["metadata"].items():
-                if isinstance(value, dict) and value.get("model_class") == "MetadataFile":
-                    path = self.app.object_store.get_filename(
-                        SimpleNamespace(id=None, uuid=value["uuid"], object_store_id=None),
-                        extra_dir="_metadata_files",
-                        extra_dir_at_root=True,
-                        alt_name=f"metadata_{value['uuid']}.dat",
-                    )
-                    with open(path, "rb") as f:
-                        dataset_attrs["metadata"][name] = ["MetadataFile", hashlib.sha256(f.read()).hexdigest()]
-        return {"results": results, "exported": exported}
-
     def _run_in_job_directory(self, args, **environ):
         env = {**os.environ, "PYTHONPATH": os.path.abspath("lib"), **environ}
         return subprocess.run(args, cwd=self.job_working_directory, env=env).returncode
 
-    def _metadata_results(self, output_name):
-        """Return the result and the metadata the metadata process wrote, with metadata files by content."""
-        metadata_directory = os.path.join(self.job_working_directory, "metadata")
-        with open(os.path.join(metadata_directory, f"metadata_results_{output_name}")) as f:
-            results = json.load(f)
-        with open(os.path.join(metadata_directory, f"metadata_out_{output_name}")) as f:
-            metadata = json.load(f)
-        for name, value in metadata.items():
-            if MetadataTempFile.is_JSONified_value(value):
-                with open(value["filename"], "rb") as f:
-                    metadata[name] = ["MetadataTempFile", hashlib.sha256(f.read()).hexdigest(), value["kwds"]]
-        return results, metadata
+    def _compare_metadata_paths(self, args=None):
+        """Set metadata with and without the model, and return where the results differ."""
+        args = args or [sys.executable, "metadata/set.py"]
+        assert self._run_in_job_directory(args, GALAXY_SET_METADATA_COMPARE_PATHS="1") == 0
+        # Only written if metadata could be set without the model.
+        with open(os.path.join(self.job_working_directory, "metadata", COMPARISON_FILENAME)) as f:
+            return json.load(f)["differences"]
+
+    def _metadata_result(self, output_name):
+        with open(os.path.join(self.job_working_directory, "metadata", f"metadata_results_{output_name}")) as f:
+            return json.load(f)
 
     def _write_file(self, path, contents):
         safe_makedirs(os.path.dirname(path))

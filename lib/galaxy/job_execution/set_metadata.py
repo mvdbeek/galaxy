@@ -23,6 +23,7 @@ from typing import (
 LAZY_IMPORTS_ENV = "GALAXY_SET_METADATA_LAZY_IMPORTS"
 CONFIGURE_ALL_MAPPERS_ENV = "GALAXY_SET_METADATA_CONFIGURE_ALL_MAPPERS"
 USE_MODEL_ENV = "GALAXY_SET_METADATA_USE_MODEL"
+COMPARE_PATHS_ENV = "GALAXY_SET_METADATA_COMPARE_PATHS"
 
 # Pydantic loads its plugins (logfire and with it opentelemetry) when the first
 # model class is built. The metadata process does not use that instrumentation.
@@ -59,6 +60,7 @@ from sqlalchemy.orm import (  # noqa: E402
 )
 from sqlalchemy.orm.interfaces import EXT_SKIP  # noqa: E402
 
+from galaxy.metadata.compare_paths import set_metadata_comparing_paths  # noqa: E402
 from galaxy.metadata.set_metadata import (  # noqa: E402
     set_metadata as _set_metadata,
     set_metadata_without_model,
@@ -101,14 +103,21 @@ def _configure_mappers_on_first_use() -> None:
     event.listen(Mapper, "after_configured", after_configured)
 
 
+def _set_metadata_with_model() -> None:
+    if os.environ.get(CONFIGURE_ALL_MAPPERS_ENV) != "1":
+        _configure_mappers_on_first_use()
+    _set_metadata()
+
+
 def set_metadata() -> None:
-    # In directory mode most jobs do not need the model, which is most of the cost of
-    # this process. Set GALAXY_SET_METADATA_USE_MODEL=1 in the job environment to always
-    # set metadata with the model.
-    if os.environ.get(USE_MODEL_ENV) == "1" or not set_metadata_without_model():
-        if os.environ.get(CONFIGURE_ALL_MAPPERS_ENV) != "1":
-            _configure_mappers_on_first_use()
-        _set_metadata()
+    # Most jobs do not need the model, which is most of the cost of this process.
+    # Set GALAXY_SET_METADATA_USE_MODEL=1 in the job environment to always set metadata
+    # with the model. Tests set GALAXY_SET_METADATA_COMPARE_PATHS=1 to set it both ways
+    # and compare the results, see galaxy.metadata.compare_paths.
+    if os.environ.get(COMPARE_PATHS_ENV) == "1":
+        set_metadata_comparing_paths(_set_metadata_with_model)
+    elif os.environ.get(USE_MODEL_ENV) == "1" or not set_metadata_without_model():
+        _set_metadata_with_model()
     # Without this the interpreter spends most of a second collecting the
     # Galaxy model graph on shutdown. The OS reclaims the memory anyway.
     gc.freeze()
