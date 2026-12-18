@@ -14,16 +14,13 @@ are written back with the job as the model store Galaxy imports, as
 
 import logging
 import os
-from decimal import Decimal
 from typing import (
     Any,
-    cast,
     ClassVar,
-    Literal,
-    overload,
     TYPE_CHECKING,
 )
 
+from galaxy.datatypes.dataset_instance import UsesDatasetAndDatatype
 from galaxy.datatypes.metadata import (
     UnmappedMetadataCollection,
     UnmappedMetadataFile,
@@ -35,7 +32,6 @@ from galaxy.schema.states import (
 )
 from galaxy.tool_util.job_streams import JobStreams
 from galaxy.util import (
-    nice_size as format_size,
     unicodify,
 )
 from galaxy.util.model_store_directory import (
@@ -55,8 +51,6 @@ from galaxy.util.model_store_directory import (
 )
 
 if TYPE_CHECKING:
-    from galaxy.datatypes.data import Data
-    from galaxy.datatypes.protocols import DatasetProtocol
     from galaxy.datatypes.registry import Registry
     from galaxy.objectstore import BaseObjectStore
 
@@ -118,7 +112,7 @@ class OutputDatasetFile(DatasetFiles):
         }
 
 
-class OutputDataset:
+class OutputDataset(UsesDatasetAndDatatype):
     """A job output, in place of a :class:`galaxy.model.DatasetInstance`."""
 
     states = DatasetState
@@ -129,7 +123,7 @@ class OutputDataset:
         dataset_attrs: dict[str, Any],
         datatypes_registry: "Registry",
     ) -> None:
-        self.datatypes_registry = datatypes_registry
+        self._datatypes_registry = datatypes_registry
         self._attrs = dataset_attrs
         self.id = dataset_attrs["id"]
         self.name = dataset_attrs["name"]
@@ -145,7 +139,7 @@ class OutputDataset:
         self.metadata_deferred = dataset_attrs.get("metadata_deferred", False)
         self.validated_state = "unknown"
         self.validated_state_message: str | None = None
-        self.dataset = OutputDatasetFile(dataset_attrs["dataset"])
+        self.dataset: OutputDatasetFile = OutputDatasetFile(dataset_attrs["dataset"])
         for uuid_attribute in ("uuid", "dataset_uuid"):
             if uuid_attribute in dataset_attrs:
                 self.dataset.uuid = dataset_attrs[uuid_attribute]
@@ -154,12 +148,8 @@ class OutputDataset:
         self.metadata = UnmappedMetadataCollection(self)
 
     @property
-    def ext(self) -> str:
-        return self.extension
-
-    @property
-    def datatype(self) -> "Data":
-        return self.datatypes_registry.get_datatype_by_extension_or_default(self.extension)
+    def datatypes_registry(self) -> "Registry":
+        return self._datatypes_registry
 
     @property
     def state(self) -> str | None:
@@ -175,81 +165,8 @@ class OutputDataset:
             self._state = None
             self.dataset.state = state
 
-    @property
-    def dbkey(self) -> str:
-        dbkey = self.metadata.dbkey
-        if not isinstance(dbkey, list):
-            dbkey = [dbkey]
-        if dbkey in [[None], []]:
-            return "?"
-        first_dbkey: str = dbkey[0]
-        return first_dbkey
-
-    @dbkey.setter
-    def dbkey(self, value: str | list[str]) -> None:
-        if "dbkey" in self.datatype.metadata_spec and not isinstance(value, list):
-            self.metadata.dbkey = [value]
-
-    @property
-    def created_from_basename(self) -> str | None:
-        return self.dataset.created_from_basename
-
-    @created_from_basename.setter
-    def created_from_basename(self, created_from_basename: str | None) -> None:
-        if self.dataset.created_from_basename is not None:
-            raise Exception("Underlying dataset already has a created_from_basename set.")
-        self.dataset.created_from_basename = created_from_basename
-
     def get_file_name(self, sync_cache: bool = True, auth: Any = None) -> str:
         return self.dataset.get_file_name(sync_cache=sync_cache, auth=auth)
-
-    @property
-    def extra_files_path(self) -> str:
-        extra_files_path: str = self.dataset.extra_files_path
-        return extra_files_path
-
-    def extra_files_path_exists(self) -> bool:
-        return self.dataset.extra_files_path_exists()
-
-    @overload
-    def get_size(self, nice_size: Literal[False] = False, calculate_size: bool = True) -> int: ...
-
-    @overload
-    def get_size(self, nice_size: Literal[True], calculate_size: bool = True) -> str: ...
-
-    def get_size(self, nice_size: bool = False, calculate_size: bool = True) -> int | str:
-        size = self.dataset.get_size(calculate_size=calculate_size)
-        return format_size(size) if nice_size else size
-
-    def set_size(self, no_extra_files: bool = False) -> None:
-        self.dataset.set_size(no_extra_files=no_extra_files)
-
-    def set_total_size(self) -> "Decimal | int":
-        return self.dataset.set_total_size()
-
-    def has_data(self) -> bool:
-        return self.dataset.has_data()
-
-    def get_mime(self) -> str:
-        try:
-            mimetype: str = self.datatypes_registry.get_mimetype_by_extension(self.extension.lower())
-            return mimetype
-        except AttributeError:
-            # extension is None
-            return "data"
-
-    def set_peek(self, line_count: int | None = None, **kwd: Any) -> None:
-        # The datatypes only convert a dataset when they display it, not when they set its peek.
-        dataset = cast("DatasetProtocol", self)
-        try:
-            # Certain datatype's set_peek methods contain a line_count argument
-            return self.datatype.set_peek(dataset, line_count=line_count, **kwd)
-        except TypeError:
-            # ... and others don't
-            return self.datatype.set_peek(dataset, **kwd)
-        except Exception:
-            # Never fail peek setting, but do log exception so datatype logic can be fixed
-            log.exception("Setting peek failed")
 
     def serialize(self) -> dict[str, Any]:
         """Return the attributes of the output, as ``HistoryDatasetAssociation.serialize`` exports them for editing.

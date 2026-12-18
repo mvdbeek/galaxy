@@ -43,6 +43,8 @@ class DatasetFiles:
     purged: bool | None
     object_store_id: str | None
     external_filename: str | None
+    # The name of the file the job wrote the dataset to, relative to its working directory.
+    created_from_basename: str | None
     _extra_files_path: str | None
     file_size: Decimal | None
     # 0 until the size of a dataset without a file size is known.
