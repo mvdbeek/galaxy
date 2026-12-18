@@ -11,6 +11,7 @@ from collections.abc import (
     Callable,
     Iterable,
     Iterator,
+    Mapping,
     Sequence,
 )
 from dataclasses import dataclass
@@ -39,6 +40,7 @@ from pydantic import (
     BaseModel,
     BeforeValidator,
     ConfigDict,
+    TypeAdapter,
 )
 from rocrate.model.computationalworkflow import (
     ComputationalWorkflow,
@@ -129,7 +131,13 @@ from galaxy.util.model_store_directory import (
     ATTRS_FILENAME_JOBS,
     ATTRS_FILENAME_LIBRARIES,
     ATTRS_FILENAME_LIBRARY_FOLDERS,
+    DATASET_COLLECTION_EDIT_ATTRIBUTES,
+    DATASET_INSTANCE_EDIT_ATTRIBUTES,
+    DatasetCollectionEditAttrs,
+    DatasetInstanceEditAttrs,
     GALAXY_EXPORT_VERSION as GALAXY_EXPORT_VERSION,
+    JOB_EDIT_ATTRIBUTES,
+    JobEditAttrs,
     ModelStoreDirectory,
     TRACEBACK,
 )
@@ -219,6 +227,12 @@ class DatasetAttributeImportModel(BaseModel):
     uuid: str | None = None
     model_config = ConfigDict(extra="ignore")
 
+
+# Validate the attributes of the objects a job edits. Unknown keys are dropped, so a metadata
+# process from another Galaxy version, e.g. one that Pulsar runs, can write keys this one ignores.
+dataset_instance_edit_attrs = TypeAdapter(DatasetInstanceEditAttrs)
+dataset_collection_edit_attrs = TypeAdapter(DatasetCollectionEditAttrs)
+job_edit_attrs = TypeAdapter(JobEditAttrs)
 
 DEFAULT_DISCARDED_DATA_TYPE = ImportDiscardedDataType.FORBID
 
@@ -698,28 +712,17 @@ class ModelImportStore(metaclass=abc.ABCMeta):
                 self.dataset_state_serialized = False
 
             if "id" in dataset_attrs and self.import_options.allow_edit and not self.sessionless:
-                model_class = getattr(model, dataset_attrs["model_class"])
-                self._assert_editable(model_class, dataset_attrs["id"])
-                dataset_instance = self.sa_session.get(model_class, dataset_attrs["id"])
+                edit_attrs = dataset_instance_edit_attrs.validate_python(dataset_attrs)
+                model_class = getattr(model, edit_attrs["model_class"])
+                self._assert_editable(model_class, edit_attrs["id"])
+                dataset_instance = self.sa_session.get(model_class, edit_attrs["id"])
                 assert isinstance(dataset_instance, model.DatasetInstance)
                 attrs_at_job_setup = self.import_options.datasets_attrs_at_job_setup.get(
-                    (dataset_attrs["model_class"], dataset_attrs["id"]), {}
+                    (edit_attrs["model_class"], edit_attrs["id"]), {}
                 )
-                attributes = [
-                    "name",
-                    "extension",
-                    "info",
-                    "blurb",
-                    "peek",
-                    "designation",
-                    "metadata",
-                    "tool_version",
-                    "validated_state",
-                    "validated_state_message",
-                ]
-                for attribute in attributes:
-                    if attribute in dataset_attrs:
-                        value = dataset_attrs[attribute]
+                for attribute in DATASET_INSTANCE_EDIT_ATTRIBUTES:
+                    if attribute in edit_attrs:
+                        value = edit_attrs[attribute]  # type: ignore[literal-required]
                         if attribute == "metadata":
                             value = replace_metadata_file(
                                 value, dataset_instance, self.sa_session, self.import_options.editable_objects
@@ -735,10 +738,10 @@ class ModelImportStore(metaclass=abc.ABCMeta):
                             )
                         setattr(dataset_instance, attribute, value)
 
-                handle_dataset_object_edit(dataset_instance, dataset_attrs)
+                handle_dataset_object_edit(dataset_instance, edit_attrs)
                 # Keep the server's visibility, which may have changed while the job ran (e.g. hidden when
                 # building a collection). The job only unhides outputs that failed.
-                if dataset_attrs.get("visible") and dataset_instance.state == dataset_instance.states.ERROR:
+                if edit_attrs.get("visible") and dataset_instance.state == dataset_instance.states.ERROR:
                     dataset_instance.visible = True
             else:
                 metadata_deferred = dataset_attrs.get("metadata_deferred", False)
@@ -1097,20 +1100,14 @@ class ModelImportStore(metaclass=abc.ABCMeta):
                 dc.element_count = len(elements_attrs)
 
             if "id" in collection_attrs and self.import_options.allow_edit and not self.sessionless:
-                self._assert_editable(model.DatasetCollection, collection_attrs["id"])
-                dc = self.sa_session.get(model.DatasetCollection, collection_attrs["id"])
-                attributes = [
-                    "collection_type",
-                    "populated_state",
-                    "populated_state_message",
-                    "column_definitions",
-                    "element_count",
-                ]
-                for attribute in attributes:
-                    if attribute in collection_attrs:
-                        setattr(dc, attribute, collection_attrs.get(attribute))
+                edit_attrs = dataset_collection_edit_attrs.validate_python(collection_attrs)
+                self._assert_editable(model.DatasetCollection, edit_attrs["id"])
+                dc = self.sa_session.get(model.DatasetCollection, edit_attrs["id"])
+                for attribute in DATASET_COLLECTION_EDIT_ATTRIBUTES:
+                    if attribute in edit_attrs:
+                        setattr(dc, attribute, edit_attrs[attribute])
                 # Clear existing elements to avoid duplicates when re-importing
-                if "elements" in collection_attrs:
+                if "elements" in edit_attrs:
                     for element in list(dc.elements):
                         self.sa_session.delete(element)
                     dc.elements.clear()
@@ -1553,11 +1550,13 @@ class ModelImportStore(metaclass=abc.ABCMeta):
             if "id" in job_attrs and not self.sessionless:
                 # only thing we allow editing currently is associations for incoming jobs.
                 assert self.import_options.allow_edit
-                job_id = job_attrs["id"]
+                edit_attrs = job_edit_attrs.validate_python(job_attrs)
+                raw_state = edit_attrs.get("state")
+                job_id = edit_attrs["id"]
                 self._assert_editable(model.Job, job_id)
                 job = self.sa_session.get(model.Job, job_id)
-                self._connect_job_io(job, job_attrs, _find_hda, _find_hdca, _find_dce)  # type: ignore[attr-defined]
-                self._set_job_attributes(job, job_attrs)  # type: ignore[attr-defined]
+                self._connect_job_io(job, edit_attrs, _find_hda, _find_hdca, _find_dce)  # type: ignore[attr-defined]
+                self._set_job_attributes(job, edit_attrs)  # type: ignore[attr-defined]
                 if raw_state:
                     # An existing job is still being finished by its job wrapper, which must not observe
                     # (or let API clients observe) a terminal state before it has run its post-processing.
@@ -1877,7 +1876,7 @@ class BaseDirectoryImportModelStore(ModelImportStore):
     def _connect_job_io(
         self,
         imported_job: model.Job,
-        job_attrs: dict[str, Any],
+        job_attrs: Mapping[str, Any],
         _find_hda: Callable,
         _find_hdca: Callable,
         _find_dce: Callable,
@@ -1940,22 +1939,8 @@ class BaseDirectoryImportModelStore(ModelImportStore):
             workflow_key = name[0 : -len(".gxwf.yml")]
             yield workflow_key, os.path.join(workflows_directory, name)
 
-    def _set_job_attributes(self, imported_job: model.Job, job_attrs: dict[str, Any]) -> None:
-        ATTRIBUTES = (
-            "info",
-            "exit_code",
-            "traceback",
-            "job_messages",
-            "tool_stdout",
-            "tool_stderr",
-            "job_stdout",
-            "job_stderr",
-            "galaxy_version",
-            "tool_state",
-            "object_store_id",
-            "object_store_id_overrides",
-        )
-        for attribute in ATTRIBUTES:
+    def _set_job_attributes(self, imported_job: model.Job, job_attrs: Mapping[str, Any]) -> None:
+        for attribute in JOB_EDIT_ATTRIBUTES:
             value = job_attrs.get(attribute)
             if value is not None:
                 setattr(imported_job, attribute, value)
@@ -1988,7 +1973,7 @@ class DirectoryImportModelStore1901(BaseDirectoryImportModelStore):
     def _connect_job_io(
         self,
         imported_job: model.Job,
-        job_attrs: dict[str, Any],
+        job_attrs: Mapping[str, Any],
         _find_hda: Callable,
         _find_hdca: Callable,
         _find_dce: Callable,
@@ -2043,7 +2028,7 @@ class DirectoryImportModelStoreLatest(BaseDirectoryImportModelStore):
     def _connect_job_io(
         self,
         imported_job: model.Job,
-        job_attrs: dict[str, Any],
+        job_attrs: Mapping[str, Any],
         _find_hda: Callable,
         _find_hdca: Callable,
         _find_dce: Callable,

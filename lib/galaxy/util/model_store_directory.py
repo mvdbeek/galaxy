@@ -4,11 +4,22 @@ A model store directory holds one JSON file of attributes per kind of exported o
 next to the dataset files. Reading and writing these files does not need the model, so
 code that runs without a Galaxy app, like the metadata process, can use this module
 without importing ``galaxy.model``.
+
+The ``...EditAttrs`` types describe the attributes Galaxy reads when a job edits the
+objects it was set up with: the job's outputs and the job itself. Galaxy validates them
+with pydantic when it imports the model store. They are ``TypedDict`` types, which cost
+nothing to define, so code that writes them does not have to import pydantic.
 """
 
 import json
 import os
-from typing import Any
+from typing import (
+    Any,
+    Literal,
+    Required,
+)
+
+from typing_extensions import TypedDict
 
 from galaxy.util.json import SafeJsonEncoder
 
@@ -68,3 +79,110 @@ class ModelStoreDirectory:
 
     def write_export_attrs(self) -> None:
         self.write(ATTRS_FILENAME_EXPORT, {"galaxy_export_version": GALAXY_EXPORT_VERSION})
+
+
+class DatasetInstanceEditAttrs(TypedDict, total=False):
+    """The attributes of a dataset instance a job edits."""
+
+    model_class: Required[Literal["HistoryDatasetAssociation", "LibraryDatasetDatasetAssociation"]]
+    id: Required[int]
+    name: str | None
+    extension: str | None
+    info: str | None
+    blurb: str | None
+    peek: str | None
+    designation: str | None
+    # MetadataFile values are references to metadata files, which Galaxy replaces with the files.
+    metadata: dict[str, Any]
+    tool_version: str | None
+    validated_state: str
+    validated_state_message: str | None
+    # Galaxy only applies a request to show the output, and only if the job failed.
+    visible: bool | None
+    # The attributes of the dataset, see DatasetAttributeImportModel.
+    dataset: dict[str, Any]
+
+
+# The attributes of a dataset instance that Galaxy sets as the job reports them.
+DATASET_INSTANCE_EDIT_ATTRIBUTES = (
+    "name",
+    "extension",
+    "info",
+    "blurb",
+    "peek",
+    "designation",
+    "metadata",
+    "tool_version",
+    "validated_state",
+    "validated_state_message",
+)
+
+
+class DatasetCollectionEditAttrs(TypedDict, total=False):
+    """The attributes of a dataset collection a job edits, e.g. one whose elements it discovered."""
+
+    id: Required[int]
+    collection_type: str
+    populated_state: str
+    populated_state_message: str | None
+    column_definitions: list[dict[str, Any]] | None
+    element_count: int | None
+    elements: list[dict[str, Any]]
+
+
+DATASET_COLLECTION_EDIT_ATTRIBUTES = (
+    "collection_type",
+    "populated_state",
+    "populated_state_message",
+    "column_definitions",
+    "element_count",
+)
+
+# The keys of input and output objects, by input or output name.
+JobIOMapping = dict[str, list[int | str] | None]
+
+
+class JobEditAttrs(TypedDict, total=False):
+    """The attributes of the job that wrote the model store."""
+
+    id: Required[int]
+    state: str | None
+    command_line: str | None
+    info: str | None
+    exit_code: int | None
+    traceback: str | None
+    job_messages: list[dict[str, Any]] | None
+    tool_stdout: str | None
+    tool_stderr: str | None
+    job_stdout: str | None
+    job_stderr: str | None
+    # The tool streams of model stores written before Galaxy 20.09.
+    stdout: str | None
+    stderr: str | None
+    galaxy_version: str | None
+    tool_state: dict[str, Any] | None
+    object_store_id: str | None
+    object_store_id_overrides: dict[str, str | None] | None
+    input_dataset_mapping: JobIOMapping
+    input_dataset_collection_mapping: JobIOMapping
+    input_dataset_collection_element_mapping: JobIOMapping
+    output_dataset_mapping: JobIOMapping
+    output_dataset_collection_mapping: JobIOMapping
+    implicit_output_dataset_collection_mapping: JobIOMapping
+
+
+# The attributes of the job that Galaxy sets as the job reports them, unless they are null.
+JOB_EDIT_ATTRIBUTES = (
+    "info",
+    "exit_code",
+    "traceback",
+    "job_messages",
+    "tool_stdout",
+    "tool_stderr",
+    "job_stdout",
+    "job_stderr",
+    "galaxy_version",
+    "tool_state",
+    "object_store_id",
+    "object_store_id_overrides",
+)

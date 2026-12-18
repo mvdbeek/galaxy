@@ -17,6 +17,7 @@ from typing import (
 from uuid import uuid4
 
 import pytest
+from pydantic import ValidationError
 from rocrate.rocrate import ROCrate
 from rocrate_validator import (
     models,
@@ -1828,6 +1829,29 @@ def test_import_edits_job_outputs(tmp_path, cat_job):
     _edit_dataset_attrs(tmp_path, name="edited")
     _import_job_outputs(tmp_path, cat_job)
     assert cat_job.output.name == "edited"
+
+
+def test_import_ignores_job_output_attributes_it_does_not_know(tmp_path, cat_job):
+    # e.g. written by the metadata process of a newer Galaxy that Pulsar runs
+    _export_for_edit(tmp_path, cat_job, cat_job.output)
+    _edit_dataset_attrs(tmp_path, name="edited", attribute_of_a_newer_galaxy={"a": 1})
+    _import_job_outputs(tmp_path, cat_job)
+    assert cat_job.output.name == "edited"
+
+
+@pytest.mark.parametrize(
+    "attributes",
+    [
+        {"model_class": "User"},
+        {"name": ["not", "a", "name"]},
+        {"metadata": "not a dict"},
+    ],
+)
+def test_import_rejects_invalid_job_output_attributes(tmp_path, cat_job, attributes):
+    _export_for_edit(tmp_path, cat_job, cat_job.output)
+    _edit_dataset_attrs(tmp_path, **attributes)
+    with pytest.raises(ValidationError):
+        _import_job_outputs(tmp_path, cat_job)
 
 
 def test_import_accepts_sessionless_string_ids(cat_job):
