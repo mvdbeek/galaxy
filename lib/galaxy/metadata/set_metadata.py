@@ -79,6 +79,7 @@ from galaxy.model import (
 from galaxy.model.store import SessionlessContext
 from galaxy.model.store.discover import MaxDiscoveredFilesExceededError
 from galaxy.objectstore import (
+    BaseObjectStore,
     build_object_store_from_config,
     ObjectStore,
 )
@@ -207,7 +208,7 @@ def get_metadata_params(tool_job_working_directory):
         raise Exception(f"Failed to find metadata/params.json from cwd [{tool_job_working_directory}]")
 
 
-def build_object_store(tool_job_working_directory) -> ObjectStore:
+def build_object_store(tool_job_working_directory) -> BaseObjectStore:
     object_store_conf_path = os.path.join(tool_job_working_directory, "metadata", "object_store_conf.json")
     with open(object_store_conf_path) as f:
         config_dict = json.load(f)

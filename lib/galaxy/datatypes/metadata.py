@@ -31,6 +31,7 @@ from sqlalchemy.orm import object_session
 from sqlalchemy.orm.attributes import flag_modified
 
 from galaxy.exceptions import RequestParameterInvalidException
+from galaxy.objectstore.dataset_files import MetadataFileLocation
 from galaxy.security.object_wrapper import sanitize_lists_to_string
 from galaxy.util import (
     form_builder,
@@ -339,6 +340,10 @@ class UnmappedMetadataCollection(MetadataCollection):
     in, and no model attribute to flag as modified.
     """
 
+    def __init__(self, parent: Any, session: Union["scoped_session", "SessionlessContext"] | None = None) -> None:
+        # The parent stands in for a DatasetInstance, e.g. galaxy.metadata.output_datasets.OutputDataset.
+        super().__init__(parent, session)
+
     def _object_session(self, item):
         return self._session
 
@@ -346,11 +351,12 @@ class UnmappedMetadataCollection(MetadataCollection):
         pass
 
 
-class UnmappedMetadataFile:
+class UnmappedMetadataFile(MetadataFileLocation):
     """A metadata file of a dataset that is not a model object, in place of ``galaxy.model.MetadataFile``.
 
     It is written to the dataset's object store, where a ``MetadataFile`` without a session
-    writes it. Galaxy creates the ``MetadataFile`` when it imports the dataset.
+    writes it. Without a session it has no id, so the object store must store by uuid.
+    Galaxy creates the ``MetadataFile`` when it imports the dataset.
     """
 
     def __init__(self, dataset, name: str | None = None, uuid: str | None = None) -> None:
@@ -358,7 +364,7 @@ class UnmappedMetadataFile:
         self.history_dataset = dataset
         self.name = name
         self.uuid = str(uuid or uuid4())
-        self.object_store_id: str | None = None
+        self.object_store_id = None
         self.deleted = False
         self.purged = False
         # A MetadataFile without an id is exported with a temporary id.
@@ -367,46 +373,6 @@ class UnmappedMetadataFile:
     @property
     def dataset(self):
         return self.history_dataset.dataset
-
-    def _object_store_and_alt_name(self):
-        dataset = self.dataset
-        if self.object_store_id is None:
-            self.object_store_id = dataset.object_store_id
-        object_store = dataset.object_store
-        assert object_store is not None
-        store_by = object_store.get_store_by(dataset)
-        assert store_by == "uuid", "A metadata file without an id must be stored by uuid"
-        return object_store, f"metadata_{self.uuid}.dat"
-
-    def update_from_file(self, file_name: str | None) -> None:
-        if not self.dataset.purged:
-            object_store, alt_name = self._object_store_and_alt_name()
-            if file_name is None:
-                # The file is already at its object store path. Without a cache sync this is a path lookup.
-                file_name = object_store.get_filename(
-                    self, extra_dir="_metadata_files", extra_dir_at_root=True, alt_name=alt_name, sync_cache=False
-                )
-            object_store.update_from_file(
-                self,
-                file_name=file_name,
-                create=True,
-                extra_dir="_metadata_files",
-                extra_dir_at_root=True,
-                alt_name=alt_name,
-            )
-
-    def get_file_name(self, sync_cache: bool = True, auth=None) -> str:
-        object_store, alt_name = self._object_store_and_alt_name()
-        if not object_store.exists(self, extra_dir="_metadata_files", extra_dir_at_root=True, alt_name=alt_name):
-            object_store.create(self, extra_dir="_metadata_files", extra_dir_at_root=True, alt_name=alt_name)
-        return object_store.get_filename(
-            self,
-            extra_dir="_metadata_files",
-            extra_dir_at_root=True,
-            alt_name=alt_name,
-            sync_cache=sync_cache,
-            auth=auth,
-        )
 
     def serialize(self) -> dict[str, Any]:
         """Return the attributes of the file, as ``MetadataFile.serialize`` exports them for editing."""

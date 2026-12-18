@@ -12,11 +12,15 @@ are written back with the job as the model store Galaxy imports, as
 :class:`galaxy.model.store.DirectoryModelExportStore` writes them for the model objects.
 """
 
-import json
 import logging
 import os
+from decimal import Decimal
 from typing import (
     Any,
+    cast,
+    ClassVar,
+    Literal,
+    overload,
     TYPE_CHECKING,
 )
 
@@ -24,23 +28,34 @@ from galaxy.datatypes.metadata import (
     UnmappedMetadataCollection,
     UnmappedMetadataFile,
 )
+from galaxy.objectstore.dataset_files import DatasetFiles
 from galaxy.schema.states import (
     DatasetState,
     JobState,
 )
+from galaxy.tool_util.job_streams import JobStreams
 from galaxy.util import (
-    DATABASE_MAX_STRING_SIZE,
-    DATABASE_MAX_STRING_SIZE_PRETTY,
     nice_size as format_size,
-    shrink_and_unicodify,
     unicodify,
 )
-from galaxy.util.json import SafeJsonEncoder
+from galaxy.util.model_store_directory import (
+    ATTRS_FILENAME_COLLECTIONS,
+    ATTRS_FILENAME_CONVERSIONS,
+    ATTRS_FILENAME_DATASETS,
+    ATTRS_FILENAME_DATASETS_PROVENANCE,
+    ATTRS_FILENAME_IMPLICIT_COLLECTION_JOBS,
+    ATTRS_FILENAME_INVOCATIONS,
+    ATTRS_FILENAME_JOBS,
+    ATTRS_FILENAME_LIBRARIES,
+    ATTRS_FILENAME_LIBRARY_FOLDERS,
+    ModelStoreDirectory,
+)
 
 if TYPE_CHECKING:
     from galaxy.datatypes.data import Data
+    from galaxy.datatypes.protocols import DatasetProtocol
     from galaxy.datatypes.registry import Registry
-    from galaxy.objectstore import ObjectStore
+    from galaxy.objectstore import BaseObjectStore
 
 log = logging.getLogger(__name__)
 
@@ -55,34 +70,21 @@ IMPORTED_DATASET_ATTRIBUTES = (
     "uuid",
 )
 
-# The files of a model store, as galaxy.model.store names them.
-ATTRS_FILENAME_DATASETS = "datasets_attrs.txt"
-ATTRS_FILENAME_JOBS = "jobs_attrs.txt"
-ATTRS_FILENAME_IMPLICIT_COLLECTION_JOBS = "implicit_collection_jobs_attrs.txt"
-ATTRS_FILENAME_COLLECTIONS = "collections_attrs.txt"
-ATTRS_FILENAME_EXPORT = "export_attrs.txt"
-ATTRS_FILENAME_LIBRARIES = "libraries_attrs.txt"
-ATTRS_FILENAME_LIBRARY_FOLDERS = "library_folders_attrs.txt"
-ATTRS_FILENAME_INVOCATIONS = "invocation_attrs.txt"
-ATTRS_FILENAME_CONVERSIONS = "implicit_dataset_conversions.txt"
-GALAXY_EXPORT_VERSION = "2"
 
-json_encoder = SafeJsonEncoder(sort_keys=True)
-
-
-class OutputDatasetFile:
+class OutputDatasetFile(DatasetFiles):
     """The file of a job output, in place of :class:`galaxy.model.Dataset`."""
 
     states = DatasetState
+    # Like galaxy.model.Dataset, all datasets of the process are in one object store.
+    object_store: ClassVar["BaseObjectStore | None"] = None
 
-    def __init__(self, dataset_attrs: dict[str, Any], object_store: "ObjectStore | None" = None) -> None:
-        self.object_store = object_store
-        self.id = dataset_attrs.get("id")
-        self.state: str = DatasetState.NEW
+    def __init__(self, dataset_attrs: dict[str, Any]) -> None:
+        self.id = dataset_attrs["id"]
+        self.state: str | None = DatasetState.NEW
         self.external_filename: str | None = None
-        self.file_size: int | None = None
+        self.file_size = None
         self.object_store_id: str | None = None
-        self.total_size: int | None = None
+        self.total_size = None
         self.created_from_basename: str | None = None
         self.uuid: str | None = None
         for attribute in IMPORTED_DATASET_ATTRIBUTES:
@@ -96,103 +98,6 @@ class OutputDatasetFile:
         # The import attaches them again from the exported attributes.
         self.hashes: list[dict[str, Any]] = dataset_attrs.get("hashes", [])
         self.sources: list[dict[str, Any]] = dataset_attrs.get("sources", [])
-
-    @property
-    def is_new(self) -> bool:
-        return self.state == self.states.NEW
-
-    def _assert_object_store_set(self) -> "ObjectStore":
-        assert self.object_store is not None, "Object Store has not been initialized"
-        return self.object_store
-
-    def get_file_name(self, sync_cache: bool = True, auth: Any = None) -> str:
-        if self.purged:
-            log.warning(f"Attempt to get file name of purged dataset {self.id}")
-            return ""
-        if not self.external_filename:
-            object_store = self._assert_object_store_set()
-            if object_store.exists(self):
-                file_name = object_store.get_filename(self, sync_cache=sync_cache, auth=auth)
-            else:
-                file_name = ""
-            if not file_name and self.state not in (self.states.NEW, self.states.QUEUED):
-                # Queued datasets can be assigned an object store and have a filename, but they aren't guaranteed to.
-                # Anything after queued should have a file name.
-                log.warning(f"Failed to determine file name for dataset {self.id} in state {self.state}")
-            return file_name
-        return os.path.abspath(self.external_filename)
-
-    @property
-    def extra_files_path(self) -> str:
-        if not self.external_extra_files_path:
-            object_store = self._assert_object_store_set()
-            if object_store.exists(self, dir_only=True, extra_dir=self._extra_files_rel_path):
-                return object_store.get_filename(self, dir_only=True, extra_dir=self._extra_files_rel_path)
-            return object_store.construct_path(self, dir_only=True, extra_dir=self._extra_files_rel_path, in_cache=True)
-        return os.path.abspath(self.external_extra_files_path)
-
-    @extra_files_path.setter
-    def extra_files_path(self, extra_files_path: str | None) -> None:
-        self.external_extra_files_path = extra_files_path or None
-
-    def extra_files_path_exists(self) -> bool:
-        return self._assert_object_store_set().exists(self, extra_dir=self._extra_files_rel_path, dir_only=True)
-
-    @property
-    def store_by(self) -> str | None:
-        return self._assert_object_store_set().get_store_by(self)
-
-    def extra_files_path_name_from(self, object_store: "ObjectStore") -> str | None:
-        if (store_by := self.store_by) is not None:
-            return f"dataset_{getattr(self, store_by)}_files"
-        return None
-
-    @property
-    def extra_files_path_name(self) -> str | None:
-        return self.extra_files_path_name_from(self._assert_object_store_set())
-
-    @property
-    def _extra_files_rel_path(self) -> str | None:
-        return self._extra_files_path or self.extra_files_path_name
-
-    def _calculate_size(self) -> int:
-        if self.external_filename:
-            try:
-                return os.path.getsize(self.external_filename)
-            except OSError:
-                return 0
-        return self._assert_object_store_set().size(self)
-
-    def get_size(self, nice_size: bool = False, calculate_size: bool = True) -> int | str:
-        if self.file_size:
-            return format_size(self.file_size) if nice_size else self.file_size
-        elif calculate_size:
-            size = self._calculate_size()
-            return format_size(size) if nice_size else size
-        return self.file_size or 0
-
-    def set_size(self, no_extra_files: bool = False) -> None:
-        if not self.file_size:
-            self.file_size = self._calculate_size()
-            if no_extra_files:
-                self.total_size = self.file_size
-
-    def set_total_size(self) -> int:
-        if self.file_size is None:
-            self.set_size()
-        self.total_size = self.file_size or 0
-        if (rel_path := self._extra_files_rel_path) is not None:
-            if self._assert_object_store_set().exists(self, extra_dir=rel_path, dir_only=True):
-                for root, _, files in os.walk(self.extra_files_path):
-                    self.total_size += sum(
-                        os.path.getsize(os.path.join(root, file))
-                        for file in files
-                        if os.path.exists(os.path.join(root, file))
-                    )
-        return self.total_size
-
-    def has_data(self) -> bool:
-        return not self.is_new and self.get_size() > 0
 
     def serialize(self) -> dict[str, Any]:
         """Return the attributes of the dataset, as ``Dataset.serialize`` exports them for editing."""
@@ -224,13 +129,12 @@ class OutputDataset:
         self,
         dataset_attrs: dict[str, Any],
         datatypes_registry: "Registry",
-        object_store: "ObjectStore | None" = None,
     ) -> None:
         self.datatypes_registry = datatypes_registry
         self._attrs = dataset_attrs
         self.id = dataset_attrs["id"]
         self.name = dataset_attrs["name"]
-        self.extension = dataset_attrs["extension"]
+        self.extension: str = dataset_attrs["extension"]
         self.info = dataset_attrs["info"]
         self.blurb = dataset_attrs["blurb"]
         self.peek = dataset_attrs["peek"]
@@ -242,7 +146,7 @@ class OutputDataset:
         self.metadata_deferred = dataset_attrs.get("metadata_deferred", False)
         self.validated_state = "unknown"
         self.validated_state_message: str | None = None
-        self.dataset = OutputDatasetFile(dataset_attrs["dataset"], object_store)
+        self.dataset = OutputDatasetFile(dataset_attrs["dataset"])
         for uuid_attribute in ("uuid", "dataset_uuid"):
             if uuid_attribute in dataset_attrs:
                 self.dataset.uuid = dataset_attrs[uuid_attribute]
@@ -259,7 +163,7 @@ class OutputDataset:
         return self.datatypes_registry.get_datatype_by_extension_or_default(self.extension)
 
     @property
-    def state(self) -> str:
+    def state(self) -> str | None:
         return self._state or self.dataset.state
 
     @state.setter
@@ -279,10 +183,11 @@ class OutputDataset:
             dbkey = [dbkey]
         if dbkey in [[None], []]:
             return "?"
-        return dbkey[0]
+        first_dbkey: str = dbkey[0]
+        return first_dbkey
 
     @dbkey.setter
-    def dbkey(self, value) -> None:
+    def dbkey(self, value: str | list[str]) -> None:
         if "dbkey" in self.datatype.metadata_spec and not isinstance(value, list):
             self.metadata.dbkey = [value]
 
@@ -301,18 +206,26 @@ class OutputDataset:
 
     @property
     def extra_files_path(self) -> str:
-        return self.dataset.extra_files_path
+        extra_files_path: str = self.dataset.extra_files_path
+        return extra_files_path
 
     def extra_files_path_exists(self) -> bool:
         return self.dataset.extra_files_path_exists()
 
+    @overload
+    def get_size(self, nice_size: Literal[False] = False, calculate_size: bool = True) -> int: ...
+
+    @overload
+    def get_size(self, nice_size: Literal[True], calculate_size: bool = True) -> str: ...
+
     def get_size(self, nice_size: bool = False, calculate_size: bool = True) -> int | str:
-        return self.dataset.get_size(nice_size=nice_size, calculate_size=calculate_size)
+        size = self.dataset.get_size(calculate_size=calculate_size)
+        return format_size(size) if nice_size else size
 
-    def set_size(self, **kwds) -> None:
-        self.dataset.set_size(**kwds)
+    def set_size(self, no_extra_files: bool = False) -> None:
+        self.dataset.set_size(no_extra_files=no_extra_files)
 
-    def set_total_size(self) -> int:
+    def set_total_size(self) -> "Decimal | int":
         return self.dataset.set_total_size()
 
     def has_data(self) -> bool:
@@ -320,18 +233,21 @@ class OutputDataset:
 
     def get_mime(self) -> str:
         try:
-            return self.datatypes_registry.get_mimetype_by_extension(self.extension.lower())
+            mimetype: str = self.datatypes_registry.get_mimetype_by_extension(self.extension.lower())
+            return mimetype
         except AttributeError:
             # extension is None
             return "data"
 
-    def set_peek(self, line_count=None, **kwd):
+    def set_peek(self, line_count: int | None = None, **kwd: Any) -> None:
+        # The datatypes only convert a dataset when they display it, not when they set its peek.
+        dataset = cast("DatasetProtocol", self)
         try:
             # Certain datatype's set_peek methods contain a line_count argument
-            return self.datatype.set_peek(self, line_count=line_count, **kwd)
+            return self.datatype.set_peek(dataset, line_count=line_count, **kwd)
         except TypeError:
             # ... and others don't
-            return self.datatype.set_peek(self, **kwd)
+            return self.datatype.set_peek(dataset, **kwd)
         except Exception:
             # Never fail peek setting, but do log exception so datatype logic can be fixed
             log.exception("Setting peek failed")
@@ -365,7 +281,7 @@ class OutputDataset:
         }
 
 
-class OutputJob:
+class OutputJob(JobStreams):
     """The job of the outputs, in place of a :class:`galaxy.model.Job`."""
 
     states = JobState
@@ -389,25 +305,6 @@ class OutputJob:
         self.job_messages: list[Any] | None = job_attrs.get("job_messages")
         # The ids of the job's outputs, by output name.
         self.output_dataset_mapping: dict[str, list[int]] = job_attrs.get("output_dataset_mapping") or {}
-
-    def set_streams(self, tool_stdout, tool_stderr, job_stdout=None, job_stderr=None, job_messages=None) -> None:
-        def shrink(what, stream):
-            if stream and len(stream) > DATABASE_MAX_STRING_SIZE:
-                log.info(
-                    "%s for %s %d is greater than %s, only a portion will be logged to database",
-                    what,
-                    type(self),
-                    self.id,
-                    DATABASE_MAX_STRING_SIZE_PRETTY,
-                )
-            return shrink_and_unicodify(stream)
-
-        self.tool_stdout = shrink("tool_stdout", tool_stdout)
-        self.tool_stderr = shrink("tool_stderr", tool_stderr)
-        self.job_stdout = shrink("job_stdout", job_stdout) if job_stdout is not None else None
-        self.job_stderr = shrink("job_stderr", job_stderr) if job_stderr is not None else None
-        if job_messages is not None:
-            self.job_messages = job_messages
 
     def serialize(self) -> dict[str, Any]:
         """Return the attributes of the job, as ``Job.serialize`` exports them with the job's inputs and outputs."""
@@ -467,7 +364,7 @@ class OutputsExportStore:
 
     def __init__(self, export_directory: str, job: OutputJob) -> None:
         os.makedirs(export_directory, exist_ok=True)
-        self.export_directory = export_directory
+        self.directory = ModelStoreDirectory(export_directory)
         self.job = job
         self.included_datasets: dict[int, OutputDataset] = {}
 
@@ -486,23 +383,21 @@ class OutputsExportStore:
         # Like DirectoryModelExportStore, export the job if it created one of the datasets.
         output_ids = {output_id for output_ids in self.job.output_dataset_mapping.values() for output_id in output_ids}
         jobs_attrs = [self.job.serialize()] if any(attrs["id"] in output_ids for attrs in datasets_attrs) else []
-        files: dict[str, Any] = {
+        # The files DirectoryModelExportStore writes for the outputs of a job.
+        files: dict[str, list[dict[str, Any]]] = {
             ATTRS_FILENAME_DATASETS: datasets_attrs,
-            f"{ATTRS_FILENAME_DATASETS}.provenance": [],
+            ATTRS_FILENAME_DATASETS_PROVENANCE: [],
             ATTRS_FILENAME_LIBRARIES: [],
             ATTRS_FILENAME_LIBRARY_FOLDERS: [],
             ATTRS_FILENAME_COLLECTIONS: [],
             ATTRS_FILENAME_CONVERSIONS: [],
             ATTRS_FILENAME_JOBS: jobs_attrs,
             ATTRS_FILENAME_IMPLICIT_COLLECTION_JOBS: [],
+            ATTRS_FILENAME_INVOCATIONS: [],
         }
         for file_name, attrs in files.items():
-            with open(os.path.join(self.export_directory, file_name), "w") as out:
-                out.write(json_encoder.encode(attrs))
-        with open(os.path.join(self.export_directory, ATTRS_FILENAME_INVOCATIONS), "w") as out:
-            json.dump([], out)
-        with open(os.path.join(self.export_directory, ATTRS_FILENAME_EXPORT), "w") as out:
-            json.dump({"galaxy_export_version": GALAXY_EXPORT_VERSION}, out)
+            self.directory.write(file_name, attrs)
+        self.directory.write_export_attrs()
 
 
 class UnsupportedOutputError(Exception):
@@ -513,12 +408,13 @@ def load_output_datasets(
     datasets_attrs: list[dict[str, Any]],
     outputs: dict[str, dict[str, Any]],
     datatypes_registry: "Registry",
-    object_store: "ObjectStore | None" = None,
+    object_store: "BaseObjectStore | None" = None,
 ) -> dict[str, OutputDataset]:
     """Return the outputs named in the metadata parameters, by output name.
 
     Raise :class:`UnsupportedOutputError` for an output this module cannot stand in for.
     """
+    OutputDatasetFile.object_store = object_store
     attrs_by_key = {(attrs.get("model_class"), attrs.get("id")): attrs for attrs in datasets_attrs}
     output_datasets = {}
     for output_name, output in outputs.items():
@@ -531,7 +427,7 @@ def load_output_datasets(
             raise UnsupportedOutputError(f"Output {output_name} has deferred metadata")
         if _has_metadata_file(metadata):
             raise UnsupportedOutputError(f"Output {output_name} has metadata files")
-        output_datasets[output_name] = OutputDataset(dataset_attrs, datatypes_registry, object_store)
+        output_datasets[output_name] = OutputDataset(dataset_attrs, datatypes_registry)
     return output_datasets
 
 
