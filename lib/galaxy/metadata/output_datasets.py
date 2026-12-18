@@ -48,6 +48,9 @@ from galaxy.util.model_store_directory import (
     ATTRS_FILENAME_JOBS,
     ATTRS_FILENAME_LIBRARIES,
     ATTRS_FILENAME_LIBRARY_FOLDERS,
+    DatasetEditAttrs,
+    DatasetInstanceEditAttrs,
+    JobEditAttrs,
     ModelStoreDirectory,
 )
 
@@ -99,15 +102,12 @@ class OutputDatasetFile(DatasetFiles):
         self.hashes: list[dict[str, Any]] = dataset_attrs.get("hashes", [])
         self.sources: list[dict[str, Any]] = dataset_attrs.get("sources", [])
 
-    def serialize(self) -> dict[str, Any]:
-        """Return the attributes of the dataset, as ``Dataset.serialize`` exports them for editing."""
+    def serialize(self) -> DatasetEditAttrs:
+        """Return the attributes of the dataset that Galaxy imports for an output."""
         return {
-            "model_class": "Dataset",
+            "id": self.id,
             "state": self.state,
-            "deleted": self.deleted,
-            "purged": self.purged,
             "external_filename": self.external_filename,
-            "_extra_files_path": self._extra_files_path,
             "file_size": int(self.file_size) if self.file_size is not None else None,
             "object_store_id": self.object_store_id,
             "total_size": int(self.total_size) if self.total_size is not None else None,
@@ -115,7 +115,6 @@ class OutputDatasetFile(DatasetFiles):
             "uuid": str(self.uuid or "") or None,
             "hashes": self.hashes,
             "sources": self.sources,
-            "id": self.id,
         }
 
 
@@ -258,8 +257,9 @@ class OutputDataset:
         Attributes the metadata process doesn't change, which Galaxy does not import for an output, are
         exported as Galaxy exported them for the job.
         """
-        return {
-            **self._attrs,
+        edited: DatasetInstanceEditAttrs = {
+            "model_class": "HistoryDatasetAssociation",
+            "id": self.id,
             "name": unicodify(self.name),
             "info": unicodify(self.info),
             "blurb": self.blurb,
@@ -270,14 +270,18 @@ class OutputDataset:
                 for name, value in self.metadata.items()
             },
             "designation": self.designation,
-            "deleted": self.deleted,
             "visible": self.visible,
-            "dataset_uuid": str(self.dataset.uuid) if self.dataset.uuid else None,
             "validated_state": self.validated_state,
             "validated_state_message": self.validated_state_message,
-            "state": self.state,
             "tool_version": self.tool_version,
             "dataset": self.dataset.serialize(),
+        }
+        return {
+            **self._attrs,
+            "deleted": self.deleted,
+            "dataset_uuid": str(self.dataset.uuid) if self.dataset.uuid else None,
+            "state": self.state,
+            **edited,
         }
 
 
@@ -308,8 +312,8 @@ class OutputJob(JobStreams):
 
     def serialize(self) -> dict[str, Any]:
         """Return the attributes of the job, as ``Job.serialize`` exports them with the job's inputs and outputs."""
-        return {
-            **self._attrs,
+        edited: JobEditAttrs = {
+            "id": self.id,
             "state": self.state,
             "command_line": self.command_line,
             "traceback": self.traceback,
@@ -319,6 +323,7 @@ class OutputJob(JobStreams):
             "job_stderr": self.job_stderr,
             "job_messages": self.job_messages,
         }
+        return {**self._attrs, **edited}
 
 
 def _with_imported_job_io(
