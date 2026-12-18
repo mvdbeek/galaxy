@@ -3,6 +3,7 @@ import os
 import shutil
 import subprocess
 import sys
+from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
@@ -15,7 +16,9 @@ from galaxy.job_execution.datasets import DatasetPath
 from galaxy.metadata import get_metadata_compute_strategy
 from galaxy.metadata.compare_paths import COMPARISON_FILENAME
 from galaxy.metadata.output_datasets import (
+    ExportedAttribute,
     load_output_datasets,
+    OutputDatasetFile,
     UnsupportedOutputError,
 )
 from galaxy.metadata.set_metadata import load_job_metadata
@@ -24,6 +27,7 @@ from galaxy.model.metadata import (
     MetadataTempFilePathError,
 )
 from galaxy.model.store import (
+    dataset_instance_edit_attrs,
     EditableObjects,
     get_import_model_store_for_directory,
     ImportOptions,
@@ -46,6 +50,7 @@ from galaxy.util.job_output_paths import (
     ensure_job_path_in_job_directory,
     InvalidDiscoveredFilePathError,
 )
+from galaxy.util.model_store_directory import DatasetEditAttrs
 from galaxy.util.unittest import TestCase
 
 REMOTE_METADATA_DIRECTORY = "/remote/job/metadata"
@@ -134,6 +139,22 @@ def test_load_output_datasets():
     assert dataset.dataset.uuid == "b11f02c0-b6b4-4bc1-bfb7-b70f1e9db029"
     # Like the model store import, which does not import purged.
     assert not dataset.dataset.purged
+
+
+def test_output_dataset_file_writes_back_what_galaxy_imports():
+    exported = {name for name, value in vars(OutputDatasetFile).items() if isinstance(value, ExportedAttribute)}
+    assert exported == set(DatasetEditAttrs.__annotations__)
+
+    dataset = load_output_datasets([_output_dataset_attrs()], OUTPUTS, example_datatype_registry_for_sample())[
+        "out_file1"
+    ].dataset
+    dataset.file_size = Decimal(12)
+    serialized = dataset.serialize()
+    assert serialized["file_size"] == 12
+    edited = dataset_instance_edit_attrs.validate_python(
+        {"model_class": "HistoryDatasetAssociation", "id": 1, "dataset": serialized}
+    )
+    assert edited["dataset"] == serialized
 
 
 @pytest.mark.parametrize(

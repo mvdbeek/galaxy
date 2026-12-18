@@ -12,12 +12,19 @@ are written back with the job as the model store Galaxy imports, as
 :class:`galaxy.model.store.DirectoryModelExportStore` writes them for the model objects.
 """
 
+import copy
 import logging
 import os
+from decimal import Decimal
 from typing import (
     Any,
+    cast,
     ClassVar,
+    Generic,
+    overload,
+    Self,
     TYPE_CHECKING,
+    TypeVar,
 )
 
 from galaxy.datatypes.dataset_instance import UsesDatasetAndDatatype
@@ -31,9 +38,7 @@ from galaxy.schema.states import (
     JobState,
 )
 from galaxy.tool_util.job_streams import JobStreams
-from galaxy.util import (
-    unicodify,
-)
+from galaxy.tool_util.output_checker import AnyJobMessage
 from galaxy.util.model_store_directory import (
     ATTRS_FILENAME_COLLECTIONS,
     ATTRS_FILENAME_CONVERSIONS,
@@ -45,8 +50,6 @@ from galaxy.util.model_store_directory import (
     ATTRS_FILENAME_LIBRARIES,
     ATTRS_FILENAME_LIBRARY_FOLDERS,
     DatasetEditAttrs,
-    DatasetInstanceEditAttrs,
-    JobEditAttrs,
     ModelStoreDirectory,
 )
 
@@ -56,16 +59,40 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-# The dataset attributes the model store import sets (see DatasetAttributeImportModel).
-IMPORTED_DATASET_ATTRIBUTES = (
-    "state",
-    "external_filename",
-    "file_size",
-    "object_store_id",
-    "total_size",
-    "created_from_basename",
-    "uuid",
-)
+T = TypeVar("T")
+
+_REQUIRED: Any = object()
+
+
+class ExportedAttribute(Generic[T]):
+    """An attribute of a stand-in that is kept in the attributes Galaxy exported for it.
+
+    Setting it changes them, so the stand-in writes them back as they are, and Galaxy imports what
+    the metadata process changed along with the rest. Without a default, the attribute must have
+    been exported.
+    """
+
+    def __init__(self, default: T = _REQUIRED) -> None:
+        self.default = default
+
+    def __set_name__(self, owner: type, name: str) -> None:
+        self.name = name
+
+    @overload
+    def __get__(self, stand_in: None, owner: type | None = None) -> Self: ...
+
+    @overload
+    def __get__(self, stand_in: object, owner: type | None = None) -> T: ...
+
+    def __get__(self, stand_in: Any, owner: type | None = None) -> Any:
+        if stand_in is None:
+            return self
+        if self.name in stand_in._attrs or self.default is _REQUIRED:
+            return stand_in._attrs[self.name]
+        return copy.copy(self.default)
+
+    def __set__(self, stand_in: Any, value: T) -> None:
+        stand_in._attrs[self.name] = value
 
 
 class OutputDatasetFile(DatasetFiles):
@@ -75,41 +102,31 @@ class OutputDatasetFile(DatasetFiles):
     # Like galaxy.model.Dataset, all datasets of the process are in one object store.
     object_store: ClassVar["BaseObjectStore | None"] = None
 
+    # The attributes Galaxy imports, DatasetEditAttrs.
+    id = ExportedAttribute[int]()
+    state = ExportedAttribute[str | None](DatasetState.NEW)
+    external_filename = ExportedAttribute[str | None](None)
+    file_size = ExportedAttribute[Decimal | None](None)
+    object_store_id = ExportedAttribute[str | None](None)
+    total_size = ExportedAttribute[Decimal | int | None](None)
+    created_from_basename = ExportedAttribute[str | None](None)
+    uuid = ExportedAttribute[str | None](None)
+    hashes = ExportedAttribute[list[dict[str, Any]]]([])
+    sources = ExportedAttribute[list[dict[str, Any]]]([])
+
     def __init__(self, dataset_attrs: dict[str, Any]) -> None:
-        self.id = dataset_attrs["id"]
-        self.state: str | None = DatasetState.NEW
-        self.external_filename: str | None = None
-        self.file_size = None
-        self.object_store_id: str | None = None
-        self.total_size = None
-        self.created_from_basename: str | None = None
-        self.uuid: str | None = None
-        for attribute in IMPORTED_DATASET_ATTRIBUTES:
-            if attribute in dataset_attrs:
-                setattr(self, attribute, dataset_attrs[attribute])
-        # Like the import, which does not set the other attributes.
+        # Galaxy exports more, which it does not import.
+        self._attrs = {key: value for key, value in dataset_attrs.items() if key in DatasetEditAttrs.__annotations__}
         self._extra_files_path: str | None = None
         self.external_extra_files_path: str | None = None
         self.deleted = False
         self.purged = False
-        # The import attaches them again from the exported attributes.
-        self.hashes: list[dict[str, Any]] = dataset_attrs.get("hashes", [])
-        self.sources: list[dict[str, Any]] = dataset_attrs.get("sources", [])
 
     def serialize(self) -> DatasetEditAttrs:
         """Return the attributes of the dataset that Galaxy imports for an output."""
-        return {
-            "id": self.id,
-            "state": self.state,
-            "external_filename": self.external_filename,
-            "file_size": int(self.file_size) if self.file_size is not None else None,
-            "object_store_id": self.object_store_id,
-            "total_size": int(self.total_size) if self.total_size is not None else None,
-            "created_from_basename": self.created_from_basename,
-            "uuid": str(self.uuid or "") or None,
-            "hashes": self.hashes,
-            "sources": self.sources,
-        }
+        # set_size measures the sizes as Decimal, as the model stores them.
+        sizes = {name: int(size) for name in ("file_size", "total_size") if (size := self._attrs.get(name)) is not None}
+        return cast(DatasetEditAttrs, {**self._attrs, **sizes})
 
 
 class OutputDataset(UsesDatasetAndDatatype):
@@ -118,33 +135,34 @@ class OutputDataset(UsesDatasetAndDatatype):
     states = DatasetState
     creating_job = None
 
-    def __init__(
-        self,
-        dataset_attrs: dict[str, Any],
-        datatypes_registry: "Registry",
-    ) -> None:
+    id = ExportedAttribute[int]()
+    name = ExportedAttribute[str | None]()
+    extension = ExportedAttribute[str]()
+    info = ExportedAttribute[str | None]()
+    blurb = ExportedAttribute[str | None]()
+    peek = ExportedAttribute[str | None]()
+    designation = ExportedAttribute[str | None]()
+    visible = ExportedAttribute[bool | None]()
+    deleted = ExportedAttribute[bool](False)
+    metadata_deferred = ExportedAttribute[bool](False)
+    tool_version = ExportedAttribute[str | None](None)
+    validated_state = ExportedAttribute[str]()
+    validated_state_message = ExportedAttribute[str | None](None)
+
+    def __init__(self, dataset_attrs: dict[str, Any], datatypes_registry: "Registry") -> None:
+        self._attrs = dict(dataset_attrs)
         self._datatypes_registry = datatypes_registry
-        self._attrs = dataset_attrs
-        self.id = dataset_attrs["id"]
-        self.name = dataset_attrs["name"]
-        self.extension: str = dataset_attrs["extension"]
-        self.info = dataset_attrs["info"]
-        self.blurb = dataset_attrs["blurb"]
-        self.peek = dataset_attrs["peek"]
-        self.designation = dataset_attrs["designation"]
-        self.visible = dataset_attrs["visible"]
-        self.deleted = dataset_attrs.get("deleted", False)
-        self.purged = False
-        self.tool_version = dataset_attrs["metadata"].get("tool_version")
-        self.metadata_deferred = dataset_attrs.get("metadata_deferred", False)
+        self._metadata = dataset_attrs["metadata"]
+        # Galaxy's import creates the instance of an output with these, and the model's defaults.
+        self.tool_version = self._metadata.get("tool_version")
         self.validated_state = "unknown"
-        self.validated_state_message: str | None = None
+        self.validated_state_message = None
+        self.purged = False
         self.dataset: OutputDatasetFile = OutputDatasetFile(dataset_attrs["dataset"])
         for uuid_attribute in ("uuid", "dataset_uuid"):
             if uuid_attribute in dataset_attrs:
                 self.dataset.uuid = dataset_attrs[uuid_attribute]
         self._state: str | None = None
-        self._metadata = dataset_attrs["metadata"]
         self.metadata = MetadataCollection(self)
 
     @property
@@ -169,36 +187,16 @@ class OutputDataset(UsesDatasetAndDatatype):
         return self.dataset.get_file_name(sync_cache=sync_cache, auth=auth)
 
     def serialize(self) -> dict[str, Any]:
-        """Return the attributes of the output, as ``HistoryDatasetAssociation.serialize`` exports them for editing.
-
-        Attributes the metadata process doesn't change, which Galaxy does not import for an output, are
-        exported as Galaxy exported them for the job.
-        """
-        edited: DatasetInstanceEditAttrs = {
-            "model_class": "HistoryDatasetAssociation",
-            "id": self.id,
-            "name": unicodify(self.name),
-            "info": unicodify(self.info),
-            "blurb": self.blurb,
-            "peek": self.peek,
-            "extension": self.extension,
+        """Return the attributes of the output, as ``HistoryDatasetAssociation.serialize`` exports them for editing."""
+        return {
+            **self._attrs,
+            "state": self.state,
+            "dataset_uuid": str(self.dataset.uuid) if self.dataset.uuid else None,
             "metadata": {
                 name: value.serialize() if isinstance(value, UnmappedMetadataFile) else value
                 for name, value in self.metadata.items()
             },
-            "designation": self.designation,
-            "visible": self.visible,
-            "validated_state": self.validated_state,
-            "validated_state_message": self.validated_state_message,
-            "tool_version": self.tool_version,
             "dataset": self.dataset.serialize(),
-        }
-        return {
-            **self._attrs,
-            "deleted": self.deleted,
-            "dataset_uuid": str(self.dataset.uuid) if self.dataset.uuid else None,
-            "state": self.state,
-            **edited,
         }
 
 
@@ -207,40 +205,29 @@ class OutputJob(JobStreams):
 
     states = JobState
 
+    id = ExportedAttribute[int]()
+    state = ExportedAttribute[str]()
+    command_line = ExportedAttribute[str | None](None)
+    traceback = ExportedAttribute[str | None](None)
+    tool_stdout = ExportedAttribute[str | None](None)
+    tool_stderr = ExportedAttribute[str | None](None)
+    job_stdout = ExportedAttribute[str | None](None)
+    job_stderr = ExportedAttribute[str | None](None)
+    job_messages = ExportedAttribute[list[AnyJobMessage] | None](None)
+    # The ids of the job's outputs, by output name.
+    output_dataset_mapping = ExportedAttribute[dict[str, list[int]]]()
+
     def __init__(
         self,
         job_attrs: dict[str, Any],
         datasets_attrs: list[dict[str, Any]],
         collections_attrs: list[dict[str, Any]],
     ) -> None:
-        job_attrs = _with_imported_job_io(job_attrs, datasets_attrs, collections_attrs)
-        self._attrs = job_attrs
-        self.id = job_attrs["id"]
-        self.state = job_attrs["state"]
-        self.command_line: str | None = job_attrs.get("command_line")
-        self.traceback: str | None = job_attrs.get("traceback")
-        self.tool_stdout: str | None = job_attrs.get("tool_stdout")
-        self.tool_stderr: str | None = job_attrs.get("tool_stderr")
-        self.job_stdout: str | None = job_attrs.get("job_stdout")
-        self.job_stderr: str | None = job_attrs.get("job_stderr")
-        self.job_messages: list[Any] | None = job_attrs.get("job_messages")
-        # The ids of the job's outputs, by output name.
-        self.output_dataset_mapping: dict[str, list[int]] = job_attrs.get("output_dataset_mapping") or {}
+        self._attrs = _with_imported_job_io(job_attrs, datasets_attrs, collections_attrs)
 
     def serialize(self) -> dict[str, Any]:
         """Return the attributes of the job, as ``Job.serialize`` exports them with the job's inputs and outputs."""
-        edited: JobEditAttrs = {
-            "id": self.id,
-            "state": self.state,
-            "command_line": self.command_line,
-            "traceback": self.traceback,
-            "tool_stdout": self.tool_stdout,
-            "tool_stderr": self.tool_stderr,
-            "job_stdout": self.job_stdout,
-            "job_stderr": self.job_stderr,
-            "job_messages": self.job_messages,
-        }
-        return {**self._attrs, **edited}
+        return dict(self._attrs)
 
 
 def _with_imported_job_io(
