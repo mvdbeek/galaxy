@@ -117,6 +117,12 @@ from galaxy.util.job_output_paths import (
     ensure_path_in_directory,
     OutputCollectionSecurityError,
 )
+from galaxy.util.model_store_directory import (
+    ATTRS_FILENAME_COLLECTIONS,
+    ATTRS_FILENAME_DATASETS,
+    ATTRS_FILENAME_JOBS,
+    ModelStoreDirectory,
+)
 
 logging.basicConfig()
 log = logging.getLogger(__name__)
@@ -840,58 +846,76 @@ def set_metadata_without_model() -> bool:
     is set, so a failure from then on is reported as :func:`set_metadata_portable` reports it.
     """
     tool_job_working_directory = Path(os.path.abspath(os.getcwd()))
-    if not (tool_job_working_directory / "metadata" / "object_store_conf.json").exists():
-        try:
-            _set_metadata_without_model(tool_job_working_directory)
-        except UnsupportedOutputError as e:
-            log.debug("Setting metadata with the model: %s", e)
-            return False
-        except Exception:
-            log.info("Setting metadata without the model failed, setting it with the model", exc_info=True)
-            return False
-        return True
     try:
-        job_outputs = load_extended_job_outputs(tool_job_working_directory)
+        job_outputs = load_job_outputs(tool_job_working_directory)
     except UnsupportedOutputError as e:
         log.debug("Setting metadata with the model: %s", e)
         return False
     except Exception:
         log.info("Loading the outputs without the model failed, setting metadata with the model", exc_info=True)
         return False
-    job_outputs.set_metadata()
+    if job_outputs.context.extended_metadata_collection:
+        job_outputs.set_metadata()
+        return True
+    try:
+        job_outputs.set_metadata()
+    except Exception:
+        log.info("Setting metadata without the model failed, setting it with the model", exc_info=True)
+        return False
     return True
 
 
 @dataclass
-class ExtendedJobOutputs:
-    """The outputs of an extended metadata job and their job, loaded without the model."""
+class JobOutputs:
+    """The outputs of a job loaded without the model, and with extended metadata their job."""
 
     context: JobOutputsContext
     outputs: dict[str, OutputDataset]
-    job: OutputJob
-    export_store: OutputsExportStore
+    job: OutputJob | None = None
+    export_store: OutputsExportStore | None = None
 
     def set_metadata(self) -> None:
-        """Set the metadata of the outputs, store them in the object store, and export them with the job."""
+        """Set the metadata of the outputs, and with extended metadata store and export them with the job.
+
+        In directory mode, raise if setting the metadata of an output failed.
+        """
         context = self.context
-        context.finish_job(self.job)
+        if self.job:
+            context.finish_job(self.job)
         for output_name, output_dict in context.metadata_params["outputs"].items():
             set_output_metadata(context, output_name, output_dict, self.outputs[output_name])
-        self.export_store.push_metadata_files()
-        self.export_store.finalize()
+            if not self.export_store:
+                results_path = context.tool_job_working_directory / "metadata" / f"metadata_results_{output_name}"
+                with open(results_path) as f:
+                    succeeded, message = json.load(f)
+                if not succeeded:
+                    raise Exception(f"Setting metadata of output {output_name} failed: {message}")
+        if self.export_store:
+            self.export_store.push_metadata_files()
+            self.export_store.finalize()
+        else:
+            # The model path rewrites the job's galaxy.json after setting metadata on the datasets it provides.
+            context.tool_provided_metadata.rewrite()
 
 
-def load_extended_job_outputs(tool_job_working_directory: Path) -> ExtendedJobOutputs:
-    """Load the outputs of an extended metadata job and their job without the model.
+def load_job_outputs(tool_job_working_directory: Path) -> JobOutputs:
+    """Load the outputs of a job, and with extended metadata their job, without the model.
 
     Raise :class:`UnsupportedOutputError` if setting their metadata needs the model. Nothing in the
     job directory or the object store has changed then, so :func:`set_metadata_portable` can set it.
     """
     metadata_directory = tool_job_working_directory / "metadata"
+    extended_metadata_collection = (metadata_directory / "object_store_conf.json").exists()
     metadata_params = get_metadata_params(tool_job_working_directory)
     outputs = metadata_params["outputs"]
     tool_provided_metadata = load_tool_provided_metadata(tool_job_working_directory, metadata_params)
-    _ensure_nothing_to_discover(tool_job_working_directory, metadata_params, tool_provided_metadata)
+    if extended_metadata_collection:
+        # With extended metadata the metadata process discovers outputs, in directory mode Galaxy does.
+        _ensure_nothing_to_discover(tool_job_working_directory, metadata_params, tool_provided_metadata)
+    elif tool_provided_metadata.get_unnamed_outputs() or any(
+        True for _ in tool_provided_metadata.get_new_datasets_for_metadata_collection()
+    ):
+        raise UnsupportedOutputError("The job provided datasets that are not among its outputs")
     try:
         ensure_output_paths_in_job_directory(tool_job_working_directory, metadata_params)
     except OutputCollectionSecurityError as e:
@@ -899,35 +923,35 @@ def load_extended_job_outputs(tool_job_working_directory: Path) -> ExtendedJobOu
         raise UnsupportedOutputError(str(e)) from e
 
     metadata_tmp_files_dir = job_metadata_directory(tool_job_working_directory)
-    # As set_metadata_portable sets it in the job.
+    # Legacy handling for datatypes that don't pass metadata_tmp_files_dir from set_meta kwargs
+    # to MetadataTempFile constructor. Remove if we ever remove TS datatypes.
     MetadataTempFile.tmp_dir = metadata_tmp_files_dir
     datatypes_registry = load_datatypes_registry(tool_job_working_directory / metadata_params["datatypes_config"])
-    object_store = build_object_store(tool_job_working_directory)
-    with open(metadata_directory / "outputs_new" / "datasets_attrs.txt") as f:
-        datasets_attrs = json.load(f)
+    object_store = build_object_store(tool_job_working_directory) if extended_metadata_collection else None
+    exported = ModelStoreDirectory(metadata_directory / "outputs_new")
+    datasets_attrs = exported.read(ATTRS_FILENAME_DATASETS)
     output_datasets = load_output_datasets(datasets_attrs, outputs, datatypes_registry, object_store)
-    for output_name, dataset in output_datasets.items():
-        _ensure_supported_output(output_name, outputs[output_name], dataset, tool_provided_metadata)
-    with open(metadata_directory / "outputs_new" / "jobs_attrs.txt") as f:
-        jobs_attrs = json.load(f)
-    if len(jobs_attrs) != 1:
-        raise UnsupportedOutputError(f"Expected the attributes of one job, found {len(jobs_attrs)}")
-    with open(metadata_directory / "outputs_new" / "collections_attrs.txt") as f:
-        collections_attrs = json.load(f)
-    job = OutputJob(jobs_attrs[0], datasets_attrs, collections_attrs)
-    export_store = OutputsExportStore(str(metadata_directory / "outputs_populated"), job)
     context = JobOutputsContext(
         tool_job_working_directory=tool_job_working_directory,
         metadata_params=metadata_params,
         tool_provided_metadata=tool_provided_metadata,
         datatypes_registry=datatypes_registry,
         metadata_tmp_files_dir=metadata_tmp_files_dir,
-        extended_metadata_collection=True,
+        extended_metadata_collection=extended_metadata_collection,
         object_store=object_store,
-        export_store=export_store,
     )
+    if not extended_metadata_collection:
+        return JobOutputs(context, output_datasets)
+
+    for output_name, dataset in output_datasets.items():
+        _ensure_supported_output(output_name, outputs[output_name], dataset, tool_provided_metadata)
+    jobs_attrs = exported.read(ATTRS_FILENAME_JOBS)
+    if len(jobs_attrs) != 1:
+        raise UnsupportedOutputError(f"Expected the attributes of one job, found {len(jobs_attrs)}")
+    job = OutputJob(jobs_attrs[0], datasets_attrs, exported.read(ATTRS_FILENAME_COLLECTIONS))
+    context.export_store = export_store = OutputsExportStore(str(metadata_directory / "outputs_populated"), job)
     context.check_job_output(is_celery_task=False)
-    return ExtendedJobOutputs(context, output_datasets, job, export_store)
+    return JobOutputs(context, output_datasets, job, export_store)
 
 
 def _ensure_nothing_to_discover(
@@ -995,43 +1019,6 @@ def _ensure_supported_output(
     ):
         # Without the model, metadata files have no id to store them by.
         raise UnsupportedOutputError(f"Output {output_name} may have metadata files, which are stored by id")
-
-
-def _set_metadata_without_model(tool_job_working_directory: Path) -> None:
-    metadata_params = get_metadata_params(tool_job_working_directory)
-    outputs = metadata_params["outputs"]
-    tool_provided_metadata = load_tool_provided_metadata(tool_job_working_directory, metadata_params)
-    if tool_provided_metadata.get_unnamed_outputs() or any(
-        True for _ in tool_provided_metadata.get_new_datasets_for_metadata_collection()
-    ):
-        raise UnsupportedOutputError("The job provided datasets that are not among its outputs")
-    ensure_output_paths_in_job_directory(tool_job_working_directory, metadata_params)
-
-    metadata_tmp_files_dir = job_metadata_directory(tool_job_working_directory)
-    # Legacy handling for datatypes that don't pass metadata_tmp_files_dir from set_meta kwargs
-    # to MetadataTempFile constructor. Remove if we ever remove TS datatypes.
-    MetadataTempFile.tmp_dir = metadata_tmp_files_dir
-    datatypes_registry = load_datatypes_registry(tool_job_working_directory / metadata_params["datatypes_config"])
-    with open(tool_job_working_directory / "metadata" / "outputs_new" / "datasets_attrs.txt") as f:
-        datasets_attrs = json.load(f)
-    output_datasets = load_output_datasets(datasets_attrs, outputs, datatypes_registry)
-    context = JobOutputsContext(
-        tool_job_working_directory=tool_job_working_directory,
-        metadata_params=metadata_params,
-        tool_provided_metadata=tool_provided_metadata,
-        datatypes_registry=datatypes_registry,
-        metadata_tmp_files_dir=metadata_tmp_files_dir,
-        extended_metadata_collection=False,
-    )
-    for output_name, output_dict in outputs.items():
-        set_output_metadata(context, output_name, output_dict, output_datasets[output_name])
-        with open(tool_job_working_directory / "metadata" / f"metadata_results_{output_name}") as f:
-            succeeded, message = json.load(f)
-        if not succeeded:
-            # set_metadata_portable sets metadata again, and reports the failure as before.
-            raise Exception(f"Setting metadata of output {output_name} failed: {message}")
-    # The model path rewrites the job's galaxy.json after setting metadata on the datasets it provides.
-    tool_provided_metadata.rewrite()
 
 
 def validate_and_load_datatypes_config(datatypes_config):
