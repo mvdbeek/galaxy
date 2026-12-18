@@ -43,14 +43,10 @@ from galaxy.util import (
     ExecutionTimer,
 )
 from galaxy.util.hash_util import HASH_NAME_MAP
-from galaxy.util.job_output_paths import (  # noqa: F401 - re-exported for existing importers
-    ensure_job_path_in_job_directory,
+from galaxy.util.job_output_paths import (
     ensure_path_in_directory,
     ExternalOutputPathNotAllowedError,
-    InvalidDiscoveredFilePathError,
-    OutputCollectionSecurityError,
     safe_path_from_directory,
-    UntrustedToolProvidedMetadataError,
 )
 
 if TYPE_CHECKING:

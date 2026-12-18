@@ -11,11 +11,6 @@ from galaxy import (
     util,
 )
 from galaxy.app_unittest_utils import tools_support
-from galaxy.model.store.discover import (
-    ExternalOutputPathNotAllowedError,
-    InvalidDiscoveredFilePathError,
-    UntrustedToolProvidedMetadataError,
-)
 from galaxy.objectstore import BaseObjectStore
 from galaxy.objectstore.examples import get_example as get_object_store_example
 from galaxy.objectstore.unittest_utils import (
@@ -27,6 +22,11 @@ from galaxy.tool_util.provided_metadata import (
     LegacyToolProvidedMetadata,
     NullToolProvidedMetadata,
     ToolProvidedMetadata,
+)
+from galaxy.util.job_output_paths import (
+    ExternalOutputPathNotAllowedError,
+    InvalidDiscoveredFilePathError,
+    UntrustedToolProvidedMetadataError,
 )
 from galaxy.util.unittest import TestCase
 

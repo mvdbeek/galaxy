@@ -28,10 +28,6 @@ from galaxy.model.store import (
     get_import_model_store_for_directory,
     ImportOptions,
 )
-from galaxy.model.store.discover import (
-    ensure_job_path_in_job_directory,
-    InvalidDiscoveredFilePathError,
-)
 from galaxy.objectstore import ObjectStorePopulator
 from galaxy.objectstore._caching_base import CachingConcreteObjectStore
 from galaxy.objectstore.caching import (
@@ -45,6 +41,10 @@ from galaxy.tools import create_tool_from_source
 from galaxy.util import (
     galaxy_directory,
     safe_makedirs,
+)
+from galaxy.util.job_output_paths import (
+    ensure_job_path_in_job_directory,
+    InvalidDiscoveredFilePathError,
 )
 from galaxy.util.unittest import TestCase
 

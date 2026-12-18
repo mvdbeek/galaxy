@@ -79,7 +79,6 @@ from galaxy.managers.job_object_staging import (
     input_url,
     INPUT_URL_LIFETIME_SECONDS,
 )
-from galaxy.model.store.discover import safe_path_from_directory
 from galaxy.tool_util.deps import dependencies
 from galaxy.tool_util.deps.container_classes import (
     Container,
@@ -95,6 +94,9 @@ from galaxy.util import (
     specs,
     string_as_bool_or_none,
     unicodify,
+)
+from galaxy.util.job_output_paths import (
+    safe_path_from_directory,
 )
 
 if TYPE_CHECKING:

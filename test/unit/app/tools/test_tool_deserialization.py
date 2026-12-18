@@ -2,7 +2,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from galaxy.model.store.discover import InvalidDiscoveredFilePathError
 from galaxy.model.unittest_utils import GalaxyDataTestApp
 from galaxy.tool_util.parser import get_tool_source
 from galaxy.tool_util.parser.cwl import CwlToolSource
@@ -13,6 +12,9 @@ from galaxy.tool_util.provided_metadata import (
 from galaxy.tool_util.toolbox import ToolLoadError
 from galaxy.tool_util_models.tool_source import HelpContent
 from galaxy.tools import create_tool_from_source
+from galaxy.util.job_output_paths import (
+    InvalidDiscoveredFilePathError,
+)
 
 XML_TOOL = """
 <tool id="tool_id" name="xml tool" version="1" profile="26.1"/>

@@ -120,9 +120,7 @@ from galaxy.model import (
 from galaxy.model.metadata import MetadataTempFilePathError
 from galaxy.model.store import copy_dataset_instance_metadata_attributes
 from galaxy.model.store.discover import (
-    ensure_job_path_in_job_directory,
     MaxDiscoveredFilesExceededError,
-    OutputCollectionSecurityError,
 )
 from galaxy.objectstore import (
     is_user_object_store,
@@ -166,6 +164,10 @@ from galaxy.util import (
 )
 from galaxy.util.bunch import Bunch
 from galaxy.util.expressions import ExpressionContext
+from galaxy.util.job_output_paths import (
+    ensure_job_path_in_job_directory,
+    OutputCollectionSecurityError,
+)
 from galaxy.util.path import external_chown
 from galaxy.util.properties import running_from_source
 from galaxy.util.xml_macros import load

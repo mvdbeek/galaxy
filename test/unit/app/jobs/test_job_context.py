@@ -15,7 +15,6 @@ from galaxy.job_execution.output_collect import (
     dataset_collector,
 )
 from galaxy.model.dataset_collections import builder
-from galaxy.model.store.discover import InvalidDiscoveredFilePathError
 from galaxy.schema.states import JobState
 from galaxy.tool_util.parser.output_collection_def import (
     FilePatternDatasetCollectionDescription,
@@ -31,6 +30,9 @@ from galaxy.tool_util.provided_metadata import (
     ToolProvidedMetadata,
 )
 from galaxy.tools import JobContext
+from galaxy.util.job_output_paths import (
+    InvalidDiscoveredFilePathError,
+)
 from ..tools.test_history_imp_exp import _mock_app
 
 if TYPE_CHECKING:

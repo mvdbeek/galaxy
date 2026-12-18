@@ -18,7 +18,9 @@ from galaxy.jobs.runners.pulsar import (
     _tool_provided_metadata_client_outputs,
     PulsarComputeEnvironment,
 )
-from galaxy.model.store.discover import InvalidDiscoveredFilePathError
+from galaxy.util.job_output_paths import (
+    InvalidDiscoveredFilePathError,
+)
 from galaxy.util.unittest import TestCase
 
 INTERACTIVE_TOOL = """

@@ -29,23 +29,19 @@ from galaxy.model.dataset_collections.type_description import COLLECTION_TYPE_DE
 from galaxy.model.store.discover import (
     discover_target_directory,
     DiscoveredFile,
-    ensure_path_in_directory,
     get_required_item,
     JsonCollectedDatasetMatch,
     MaxDiscoveredFilesExceededError,
     MetadataSourceProvider as AbstractMetadataSourceProvider,
     ModelPersistenceContext,
-    OutputCollectionSecurityError,
     PermissionProvider as AbstractPermissionProvider,
     persist_elements_to_folder,
     persist_elements_to_hdca,
     persist_hdas,
     RegexCollectedDatasetMatch,
     resolve_discovered_extension,
-    safe_path_from_directory,
     SessionlessModelPersistenceContext,
     UNSET,
-    UntrustedToolProvidedMetadataError,
 )
 from galaxy.objectstore import ObjectStore
 from galaxy.tool_util.parser.output_collection_def import (
@@ -58,6 +54,12 @@ from galaxy.tool_util.parser.output_objects import (
     ToolOutputCollection,
 )
 from galaxy.tool_util.provided_metadata import BaseToolProvidedMetadata
+from galaxy.util.job_output_paths import (
+    ensure_path_in_directory,
+    OutputCollectionSecurityError,
+    safe_path_from_directory,
+    UntrustedToolProvidedMetadataError,
+)
 
 if TYPE_CHECKING:
     from galaxy.model import (
