@@ -221,6 +221,7 @@ from galaxy.schema.states import (
 from galaxy.schema.workflow.comments import WorkflowCommentModel
 from galaxy.security import get_permitted_actions
 from galaxy.security.idencoding import IdEncodingHelper
+from galaxy.tool_util.job_streams import JobStreams
 from galaxy.tool_util.output_checker import AnyJobMessage
 from galaxy.tool_util_models.sample_sheet import (
     SampleSheetColumnDefinitions,
@@ -647,7 +648,7 @@ def cached_id(galaxy_model_object):
     return galaxy_model_object.id
 
 
-class JobLike:
+class JobLike(JobStreams):
     job_messages: Mapped[list[AnyJobMessage] | None]
     tool_id: str | None
     MAX_NUMERIC = 10 ** (JOB_METRIC_PRECISION - JOB_METRIC_SCALE) - 1
@@ -684,40 +685,6 @@ class JobLike:
         # TODO: Make iterable, concatenate with chain
         return self.text_metrics + self.numeric_metrics
 
-    def set_streams(
-        self,
-        tool_stdout,
-        tool_stderr,
-        job_stdout=None,
-        job_stderr=None,
-        job_messages: list[AnyJobMessage] | None = None,
-    ):
-        def shrink_and_unicodify(what, stream):
-            if stream and len(stream) > galaxy.util.DATABASE_MAX_STRING_SIZE:
-                log.info(
-                    "%s for %s %d is greater than %s, only a portion will be logged to database",
-                    what,
-                    type(self),
-                    self.id,
-                    galaxy.util.DATABASE_MAX_STRING_SIZE_PRETTY,
-                )
-            return galaxy.util.shrink_and_unicodify(stream)
-
-        self.tool_stdout = shrink_and_unicodify("tool_stdout", tool_stdout)
-        self.tool_stderr = shrink_and_unicodify("tool_stderr", tool_stderr)
-        if job_stdout is not None:
-            self.job_stdout = shrink_and_unicodify("job_stdout", job_stdout)
-        else:
-            self.job_stdout = None
-
-        if job_stderr is not None:
-            self.job_stderr = shrink_and_unicodify("job_stderr", job_stderr)
-        else:
-            self.job_stderr = None
-
-        if job_messages is not None:
-            self.job_messages = cast(list[AnyJobMessage] | None, job_messages)
-
     def log_str(self) -> str:
         extra = ""
         if (safe_id := getattr(self, "id", None)) is not None:
@@ -726,28 +693,6 @@ class JobLike:
             extra += "unflushed"
 
         return f"{self.__class__.__name__}[{extra},tool_id={self.tool_id}]"
-
-    @property
-    def stdout(self):
-        stdout = self.tool_stdout or ""
-        if self.job_stdout:
-            stdout += f"\n{self.job_stdout}"
-        return stdout
-
-    @stdout.setter
-    def stdout(self, stdout):
-        raise NotImplementedError("Attempt to set stdout, must set tool_stdout or job_stdout")
-
-    @property
-    def stderr(self):
-        stderr = self.tool_stderr or ""
-        if self.job_stderr:
-            stderr += f"\n{self.job_stderr}"
-        return stderr
-
-    @stderr.setter
-    def stderr(self, stderr):
-        raise NotImplementedError("Attempt to set stdout, must set tool_stderr or job_stderr")
 
 
 # Datasets counted towards a user's usage: referenced by an unpurged HDA in an
