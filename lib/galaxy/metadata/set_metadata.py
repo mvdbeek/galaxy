@@ -55,7 +55,6 @@ from galaxy.model import (
     JobOutputNameTooLongError,
     store,
 )
-from galaxy.model.custom_types import total_size
 from galaxy.model.metadata import MetadataTempFile
 from galaxy.model.store import SessionlessContext
 from galaxy.model.store.discover import (
@@ -91,6 +90,7 @@ from galaxy.util import (
     safe_contains,
     stringify_dictionary_keys,
     StrPath,
+    total_size,
     unicodify,
 )
 from galaxy.util.expressions import ExpressionContext
