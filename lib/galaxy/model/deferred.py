@@ -59,6 +59,7 @@ log = logging.getLogger(__name__)
 def _persist_extra_files(object_store: ObjectStore, dataset: Dataset, extra_files_path: str) -> None:
     """Push ``extra_files_path`` to the object store; on failure, remove what was already pushed."""
     extra_files_path_name = dataset.extra_files_path_name_from(object_store)
+    assert extra_files_path_name is not None, "The object store does not store datasets by id or uuid"
     try:
         persist_extra_files_for_dataset(object_store, extra_files_path, dataset, extra_files_path_name)
     except Exception:

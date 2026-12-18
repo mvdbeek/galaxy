@@ -300,9 +300,9 @@ class JobIO(UsesDictVisibleKeys):
                     pass
             real_path = da.dataset.get_file_name(sync_cache=False)
             assert da.dataset.dataset is not None
-            false_extra_files_path = os.path.join(
-                os.path.dirname(da_false_path or real_path), da.dataset.dataset.extra_files_path_name
-            )
+            extra_files_path_name = da.dataset.dataset.extra_files_path_name
+            assert extra_files_path_name is not None, "The object store does not store datasets by id or uuid"
+            false_extra_files_path = os.path.join(os.path.dirname(da_false_path or real_path), extra_files_path_name)
 
             mutable = da.dataset.dataset.external_filename is None
             dataset_path = DatasetPath(

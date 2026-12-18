@@ -734,7 +734,9 @@ def collect_extra_files(
     """
     # TODO: should this use compute_environment to determine the extra files path ?
     assert dataset.dataset
-    real_file_name = file_name = dataset.dataset.extra_files_path_name_from(object_store)
+    real_file_name = dataset.dataset.extra_files_path_name_from(object_store)
+    assert real_file_name is not None, "The object store does not store datasets by id or uuid"
+    file_name = real_file_name
     if extra_files_dir_name:
         file_name = extra_files_dir_name
     elif outputs_to_working_directory:
