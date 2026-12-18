@@ -264,6 +264,7 @@ from galaxy.util.hash_util import (
     new_insecure_hash,
 )
 from galaxy.util.json import safe_loads
+from galaxy.util.model_store_directory import ATTRS_FILENAME_HISTORY
 from galaxy.util.sanitize_html import sanitize_html
 from galaxy.util.user_input import validate_password_str
 
@@ -3541,7 +3542,7 @@ class JobExportHistoryArchive(Base, RepresentById):
     dataset: Mapped[Optional["Dataset"]] = relationship()
     history: Mapped[Optional["History"]] = relationship(back_populates="exports")
 
-    ATTRS_FILENAME_HISTORY = "history_attrs.txt"
+    ATTRS_FILENAME_HISTORY = ATTRS_FILENAME_HISTORY
 
     def __init__(self, compressed=False, **kwd):
         if "history" in kwd:

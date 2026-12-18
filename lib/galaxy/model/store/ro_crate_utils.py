@@ -20,6 +20,18 @@ from galaxy.model import (
     WorkflowInvocation,
     WorkflowInvocationStep,
 )
+from galaxy.util.model_store_directory import (
+    ATTRS_FILENAME_COLLECTIONS,
+    ATTRS_FILENAME_DATASETS,
+    ATTRS_FILENAME_DATASETS_PROVENANCE,
+    ATTRS_FILENAME_EXPORT,
+    ATTRS_FILENAME_HISTORY,
+    ATTRS_FILENAME_IMPLICIT_COLLECTION_JOBS,
+    ATTRS_FILENAME_INVOCATIONS,
+    ATTRS_FILENAME_JOBS,
+    ATTRS_FILENAME_LIBRARIES,
+    ATTRS_FILENAME_LIBRARY_FOLDERS,
+)
 from galaxy.util.path import StrPath
 from .datasets_mapping import DATASETS_MAPPING_FILENAME
 
@@ -32,16 +44,6 @@ WROC_PROFILE_VERSION = "1.0"
 GALAXY_EXPORT_VERSION = "2.0"
 
 DATASETS_MAPPING_ENCODING_FORMAT = "text/tab-separated-values"
-
-ATTRS_FILENAME_HISTORY = "history_attrs.txt"
-ATTRS_FILENAME_DATASETS = "datasets_attrs.txt"
-ATTRS_FILENAME_JOBS = "jobs_attrs.txt"
-ATTRS_FILENAME_IMPLICIT_COLLECTION_JOBS = "implicit_collection_jobs_attrs.txt"
-ATTRS_FILENAME_COLLECTIONS = "collections_attrs.txt"
-ATTRS_FILENAME_EXPORT = "export_attrs.txt"
-ATTRS_FILENAME_LIBRARIES = "libraries_attrs.txt"
-ATTRS_FILENAME_LIBRARY_FOLDERS = "library_folders_attrs.txt"
-ATTRS_FILENAME_INVOCATIONS = "invocation_attrs.txt"
 
 
 def add_mapping_file_to_crate(crate: ROCrate, export_directory: StrPath) -> None:
@@ -507,7 +509,7 @@ class WorkflowRunCrateProfileBuilder:
                     properties=properties,
                 )
 
-        prov_target = f"{ATTRS_FILENAME_DATASETS}.provenance"
+        prov_target = ATTRS_FILENAME_DATASETS_PROVENANCE
         provenance_attrs_path = os.path.join(self.model_store.export_directory, prov_target)
         description = " ".join(prov_target.split("_")[:-1])
         if os.path.exists(provenance_attrs_path):

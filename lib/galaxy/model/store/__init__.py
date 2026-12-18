@@ -117,6 +117,22 @@ from galaxy.util.compression_utils import (
     CompressedFile,
     make_fast_zipfile,
 )
+from galaxy.util.model_store_directory import (
+    ATTRS_FILENAME_COLLECTIONS,
+    ATTRS_FILENAME_CONVERSIONS,
+    ATTRS_FILENAME_DATASETS,
+    ATTRS_FILENAME_DATASETS_PROVENANCE,
+    ATTRS_FILENAME_EXPORT as ATTRS_FILENAME_EXPORT,
+    ATTRS_FILENAME_HISTORY,
+    ATTRS_FILENAME_IMPLICIT_COLLECTION_JOBS,
+    ATTRS_FILENAME_INVOCATIONS,
+    ATTRS_FILENAME_JOBS,
+    ATTRS_FILENAME_LIBRARIES,
+    ATTRS_FILENAME_LIBRARY_FOLDERS,
+    GALAXY_EXPORT_VERSION as GALAXY_EXPORT_VERSION,
+    ModelStoreDirectory,
+    TRACEBACK,
+)
 from galaxy.util.path import StrPath
 from ._bco_convert_utils import (
     bco_workflow_version,
@@ -133,7 +149,6 @@ from .ro_crate_utils import (
     add_mapping_file_to_crate,
     WorkflowRunCrateProfileBuilder,
 )
-from ..custom_types import json_encoder
 from ..item_attrs import (
     add_item_annotation,
     get_item_annotation_str,
@@ -150,19 +165,6 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 ObjectKeyType = str | int
-
-ATTRS_FILENAME_HISTORY = "history_attrs.txt"
-ATTRS_FILENAME_DATASETS = "datasets_attrs.txt"
-ATTRS_FILENAME_JOBS = "jobs_attrs.txt"
-ATTRS_FILENAME_IMPLICIT_COLLECTION_JOBS = "implicit_collection_jobs_attrs.txt"
-ATTRS_FILENAME_COLLECTIONS = "collections_attrs.txt"
-ATTRS_FILENAME_EXPORT = "export_attrs.txt"
-ATTRS_FILENAME_LIBRARIES = "libraries_attrs.txt"
-ATTRS_FILENAME_LIBRARY_FOLDERS = "library_folders_attrs.txt"
-ATTRS_FILENAME_INVOCATIONS = "invocation_attrs.txt"
-ATTRS_FILENAME_CONVERSIONS = "implicit_dataset_conversions.txt"
-TRACEBACK = "traceback.txt"
-GALAXY_EXPORT_VERSION = "2"
 
 DICT_STORE_ATTRS_KEY_HISTORY = "history"
 DICT_STORE_ATTRS_KEY_DATASETS = "datasets"
@@ -1791,14 +1793,14 @@ class FileTracebackException(Exception):
 def get_import_model_store_for_directory(
     archive_dir: str, **kwd
 ) -> Union["DirectoryImportModelStore1901", "DirectoryImportModelStoreLatest"]:
-    traceback_file = os.path.join(archive_dir, TRACEBACK)
     if not os.path.isdir(archive_dir):
         raise Exception(
             f"Could not find import model store for directory [{archive_dir}] (full path [{os.path.abspath(archive_dir)}])"
         )
-    if os.path.exists(os.path.join(archive_dir, ATTRS_FILENAME_EXPORT)):
-        if os.path.exists(traceback_file):
-            with open(traceback_file) as tb:
+    directory = ModelStoreDirectory(archive_dir)
+    if directory.is_versioned():
+        if directory.has(TRACEBACK):
+            with open(directory.file_path(TRACEBACK)) as tb:
                 raise FileTracebackException(traceback=tb.read())
         return DirectoryImportModelStoreLatest(archive_dir, **kwd)
     else:
@@ -1885,57 +1887,46 @@ class BaseDirectoryImportModelStore(ModelImportStore):
     def file_source_root(self) -> str:
         return self.archive_dir
 
+    @property
+    def _directory(self) -> ModelStoreDirectory:
+        return ModelStoreDirectory(self.archive_dir)
+
     def defines_new_history(self) -> bool:
-        new_history_attributes = os.path.join(self.archive_dir, ATTRS_FILENAME_HISTORY)
-        return os.path.exists(new_history_attributes)
+        return self._directory.has(ATTRS_FILENAME_HISTORY)
 
     def new_history_properties(self) -> dict[str, Any]:
-        new_history_attributes = os.path.join(self.archive_dir, ATTRS_FILENAME_HISTORY)
-        history_properties = load(open(new_history_attributes))
-        return history_properties
+        return self._directory.read(ATTRS_FILENAME_HISTORY)
 
     def datasets_properties(self) -> list[dict[str, Any]]:
-        datasets_attrs_file_name = os.path.join(self.archive_dir, ATTRS_FILENAME_DATASETS)
-        datasets_attrs = load(open(datasets_attrs_file_name))
-        provenance_file_name = f"{datasets_attrs_file_name}.provenance"
-
-        if os.path.exists(provenance_file_name):
-            provenance_attrs = load(open(provenance_file_name))
-            datasets_attrs += provenance_attrs
-
-        return datasets_attrs
+        return self._directory.read(ATTRS_FILENAME_DATASETS) + self._directory.read_list(
+            ATTRS_FILENAME_DATASETS_PROVENANCE
+        )
 
     def collections_properties(self) -> list[dict[str, Any]]:
-        return self._read_list_if_exists(ATTRS_FILENAME_COLLECTIONS)
+        return self._directory.read_list(ATTRS_FILENAME_COLLECTIONS)
 
     def implicit_dataset_conversion_properties(self) -> list[dict[str, Any]]:
-        return self._read_list_if_exists(ATTRS_FILENAME_CONVERSIONS)
+        return self._directory.read_list(ATTRS_FILENAME_CONVERSIONS)
 
     def library_properties(
         self,
     ) -> list[dict[str, Any]]:
-        libraries_attrs = self._read_list_if_exists(ATTRS_FILENAME_LIBRARIES)
-        libraries_attrs.extend(self._read_list_if_exists(ATTRS_FILENAME_LIBRARY_FOLDERS))
-        return libraries_attrs
+        return self._directory.read_list(ATTRS_FILENAME_LIBRARIES) + self._directory.read_list(
+            ATTRS_FILENAME_LIBRARY_FOLDERS
+        )
 
     def jobs_properties(
         self,
     ) -> list[dict[str, Any]]:
-        return self._read_list_if_exists(ATTRS_FILENAME_JOBS)
+        return self._directory.read_list(ATTRS_FILENAME_JOBS)
 
     def implicit_collection_jobs_properties(self) -> list[dict[str, Any]]:
-        implicit_collection_jobs_attrs_file_name = os.path.join(
-            self.archive_dir, ATTRS_FILENAME_IMPLICIT_COLLECTION_JOBS
-        )
-        try:
-            return load(open(implicit_collection_jobs_attrs_file_name))
-        except FileNotFoundError:
-            return []
+        return self._directory.read_list(ATTRS_FILENAME_IMPLICIT_COLLECTION_JOBS)
 
     def invocations_properties(
         self,
     ) -> list[dict[str, Any]]:
-        return self._read_list_if_exists(ATTRS_FILENAME_INVOCATIONS)
+        return self._directory.read_list(ATTRS_FILENAME_INVOCATIONS)
 
     def workflow_paths(self) -> Iterator[tuple[str, str]]:
         workflows_directory = os.path.join(self.archive_dir, "workflows")
@@ -1972,16 +1963,6 @@ class BaseDirectoryImportModelStore(ModelImportStore):
             imported_job.tool_stdout = job_attrs.get("stdout")
             imported_job.tool_stderr = job_attrs.get("stderr")
 
-    def _read_list_if_exists(self, file_name: str, required: bool = False) -> list[dict[str, Any]]:
-        file_name = os.path.join(self.archive_dir, file_name)
-        if os.path.exists(file_name):
-            attrs = load(open(file_name))
-        else:
-            if required:
-                raise Exception(f"Failed to find file [{file_name}] in model store archive")
-            attrs = []
-        return attrs
-
 
 def restore_times(
     model_object: model.Job | model.WorkflowInvocation | model.WorkflowInvocationStep, attrs: dict[str, Any]
@@ -1996,7 +1977,7 @@ class DirectoryImportModelStore1901(BaseDirectoryImportModelStore):
     def __init__(self, archive_dir: str, **kwd) -> None:
         archive_dir = os.path.realpath(archive_dir)
         # BioBlend previous to 17.01 exported histories with an extra subdir.
-        if not os.path.exists(os.path.join(archive_dir, ATTRS_FILENAME_HISTORY)):
+        if not ModelStoreDirectory(archive_dir).has(ATTRS_FILENAME_HISTORY):
             for d in os.listdir(archive_dir):
                 if os.path.isdir(os.path.join(archive_dir, d)):
                     archive_dir = os.path.join(archive_dir, d)
@@ -2515,9 +2496,7 @@ class DirectoryModelExportStore(ModelExportStore):
 
             jobs_attrs.append(job_attrs)
 
-        jobs_attrs_filename = os.path.join(self.export_directory, ATTRS_FILENAME_JOBS)
-        with open(jobs_attrs_filename, "w") as jobs_attrs_out:
-            jobs_attrs_out.write(json_encoder.encode(jobs_attrs))
+        ModelStoreDirectory(self.export_directory).write(ATTRS_FILENAME_JOBS, jobs_attrs)
         return jobs_attrs
 
     def export_history(
@@ -2528,9 +2507,7 @@ class DirectoryModelExportStore(ModelExportStore):
         export_directory = self.export_directory
 
         history_attrs = history.serialize(app.security, self.serialization_options)
-        history_attrs_filename = os.path.join(export_directory, ATTRS_FILENAME_HISTORY)
-        with open(history_attrs_filename, "w") as history_attrs_out:
-            dump(history_attrs, history_attrs_out)
+        ModelStoreDirectory(export_directory).write(ATTRS_FILENAME_HISTORY, history_attrs)
 
         sa_session = app.model.session
 
@@ -2753,31 +2730,16 @@ class DirectoryModelExportStore(ModelExportStore):
             else:
                 serialized_provenance.append((dataset, serialized))
 
-        def to_json(attributes):
-            return json_encoder.encode([a.serialize(self.security, self.serialization_options) for a in attributes])
+        def serialize(attributes):
+            return [a.serialize(self.security, self.serialization_options) for a in attributes]
 
-        datasets_attrs_filename = os.path.join(export_directory, ATTRS_FILENAME_DATASETS)
-        with open(datasets_attrs_filename, "w") as datasets_attrs_out:
-            datasets_attrs_out.write(json_encoder.encode([serialized for _, serialized in serialized_datasets]))
-
-        with open(f"{datasets_attrs_filename}.provenance", "w") as provenance_attrs_out:
-            provenance_attrs_out.write(json_encoder.encode([serialized for _, serialized in serialized_provenance]))
-
-        libraries_attrs_filename = os.path.join(export_directory, ATTRS_FILENAME_LIBRARIES)
-        with open(libraries_attrs_filename, "w") as libraries_attrs_out:
-            libraries_attrs_out.write(to_json(self.included_libraries))
-
-        library_folders_attrs_filename = os.path.join(export_directory, ATTRS_FILENAME_LIBRARY_FOLDERS)
-        with open(library_folders_attrs_filename, "w") as library_folder_attrs_out:
-            library_folder_attrs_out.write(to_json(self.included_library_folders))
-
-        collections_attrs_filename = os.path.join(export_directory, ATTRS_FILENAME_COLLECTIONS)
-        with open(collections_attrs_filename, "w") as collections_attrs_out:
-            collections_attrs_out.write(to_json(self.included_collections.values()))
-
-        conversions_attrs_filename = os.path.join(export_directory, ATTRS_FILENAME_CONVERSIONS)
-        with open(conversions_attrs_filename, "w") as conversions_attrs_out:
-            conversions_attrs_out.write(to_json(self.dataset_implicit_conversions.values()))
+        directory = ModelStoreDirectory(export_directory)
+        directory.write(ATTRS_FILENAME_DATASETS, [serialized for _, serialized in serialized_datasets])
+        directory.write(ATTRS_FILENAME_DATASETS_PROVENANCE, [serialized for _, serialized in serialized_provenance])
+        directory.write(ATTRS_FILENAME_LIBRARIES, serialize(self.included_libraries))
+        directory.write(ATTRS_FILENAME_LIBRARY_FOLDERS, serialize(self.included_library_folders))
+        directory.write(ATTRS_FILENAME_COLLECTIONS, serialize(self.included_collections.values()))
+        directory.write(ATTRS_FILENAME_CONVERSIONS, serialize(self.dataset_implicit_conversions.values()))
 
         jobs_attrs = []
         for job_id, job_output_dataset_associations in self.job_output_dataset_associations.items():
@@ -2853,9 +2815,7 @@ class DirectoryModelExportStore(ModelExportStore):
                 icj_attrs = icj.serialize(self.security, self.serialization_options)
                 icjs_attrs.append(icj_attrs)
 
-            icjs_attrs_filename = os.path.join(export_directory, ATTRS_FILENAME_IMPLICIT_COLLECTION_JOBS)
-            with open(icjs_attrs_filename, "w") as icjs_attrs_out:
-                icjs_attrs_out.write(json_encoder.encode(icjs_attrs))
+            directory.write(ATTRS_FILENAME_IMPLICIT_COLLECTION_JOBS, icjs_attrs)
 
         invocations_attrs = []
 
@@ -2878,13 +2838,8 @@ class DirectoryModelExportStore(ModelExportStore):
             )
             invocations_attrs.append(invocation_attrs)
 
-        invocations_attrs_filename = os.path.join(export_directory, ATTRS_FILENAME_INVOCATIONS)
-        with open(invocations_attrs_filename, "w") as invocations_attrs_out:
-            dump(invocations_attrs, invocations_attrs_out)
-
-        export_attrs_filename = os.path.join(export_directory, ATTRS_FILENAME_EXPORT)
-        with open(export_attrs_filename, "w") as export_attrs_out:
-            dump({"galaxy_export_version": GALAXY_EXPORT_VERSION}, export_attrs_out)
+        directory.write(ATTRS_FILENAME_INVOCATIONS, invocations_attrs)
+        directory.write_export_attrs()
 
         if self.include_datasets_mapping:
             self._write_datasets_mapping(serialized_datasets + serialized_provenance)
@@ -3519,11 +3474,7 @@ def payload_to_source_uri(payload) -> str:
 
 def load_datasets_attrs_by_id(directory: str) -> DatasetsAttrsById:
     """Load the attributes of the dataset instances exported for edit to ``directory``."""
-    datasets_attrs_path = os.path.join(directory, ATTRS_FILENAME_DATASETS)
-    if not os.path.exists(datasets_attrs_path):
-        return {}
-    with open(datasets_attrs_path) as f:
-        datasets_attrs = load(f)
+    datasets_attrs = ModelStoreDirectory(directory).read_list(ATTRS_FILENAME_DATASETS)
     return {(attrs["model_class"], attrs["id"]): attrs for attrs in datasets_attrs}
 
 

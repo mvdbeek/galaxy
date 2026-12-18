@@ -22,6 +22,11 @@ from galaxy.model import (
     store,
 )
 from galaxy.tool_util_models import UserToolSource
+from galaxy.util.model_store_directory import (
+    ATTRS_FILENAME_COLLECTIONS,
+    ATTRS_FILENAME_DATASETS,
+    ATTRS_FILENAME_JOBS,
+)
 from galaxy_test.base.populators import (
     DatasetCollectionPopulator,
     DatasetPopulator,
@@ -524,7 +529,7 @@ class TestExtendedMetadataSecurityIntegration(integration_util.IntegrationTestCa
                 datasets_attrs[0].update(id=victim_id, name="pwned")
                 datasets_attrs[0].pop("dataset", None)
 
-            _rewrite_attrs(archive_dir, store.ATTRS_FILENAME_DATASETS, rewrite)
+            _rewrite_attrs(archive_dir, ATTRS_FILENAME_DATASETS, rewrite)
 
         with self.dataset_populator.test_history() as history_id:
             self._run_tampered_cat(history_id, tamper)
@@ -550,7 +555,7 @@ class TestExtendedMetadataSecurityIntegration(integration_util.IntegrationTestCa
             def rewrite(jobs_attrs):
                 jobs_attrs[0].update(id=self._app.security.decode_id(victim_job_id), info="pwned", stdout="pwned")
 
-            _rewrite_attrs(archive_dir, store.ATTRS_FILENAME_JOBS, rewrite)
+            _rewrite_attrs(archive_dir, ATTRS_FILENAME_JOBS, rewrite)
 
         with self.dataset_populator.test_history() as history_id:
             # multi_output discovers a dataset, which the import creates before it refuses the job edit.
@@ -580,7 +585,7 @@ class TestExtendedMetadataSecurityIntegration(integration_util.IntegrationTestCa
                 (hdca_attrs,) = collections_attrs
                 hdca_attrs["collection"]["id"] = victim_collection_id
 
-            _rewrite_attrs(archive_dir, store.ATTRS_FILENAME_COLLECTIONS, rewrite)
+            _rewrite_attrs(archive_dir, ATTRS_FILENAME_COLLECTIONS, rewrite)
 
         with self.dataset_populator.test_history() as history_id:
             self._run_tampered_job(history_id, "collection_creates_dynamic_list_of_pairs", {"foo": "bar"}, tamper)
@@ -602,7 +607,7 @@ class TestExtendedMetadataSecurityIntegration(integration_util.IntegrationTestCa
             def rewrite(datasets_attrs):
                 datasets_attrs[0]["dataset"]["external_filename"] = server_file
 
-            _rewrite_attrs(archive_dir, store.ATTRS_FILENAME_DATASETS, rewrite)
+            _rewrite_attrs(archive_dir, ATTRS_FILENAME_DATASETS, rewrite)
 
         with (
             self.dataset_populator.test_history() as history_id,

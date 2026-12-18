@@ -50,6 +50,13 @@ from galaxy.model.unittest_utils.store_fixtures import (
 )
 from galaxy.objectstore.unittest_utils import Config as TestConfig
 from galaxy.util.compression_utils import CompressedFile
+from galaxy.util.model_store_directory import (
+    ATTRS_FILENAME_COLLECTIONS,
+    ATTRS_FILENAME_DATASETS,
+    ATTRS_FILENAME_HISTORY,
+    ATTRS_FILENAME_JOBS,
+    TRACEBACK,
+)
 from ..test_galaxy_mapping import (
     _invocation_for_workflow,
     _workflow_from_steps,
@@ -389,7 +396,7 @@ def test_import_library_from_dict_unregistered_extension():
 )
 def test_import_edit_dataset_unregistered_extension(keep_unregistered_extensions, expected_extension):
     app, h, temp_directory, import_history = _setup_simple_export({"for_edit": True})
-    datasets_metadata_path = os.path.join(temp_directory, store.ATTRS_FILENAME_DATASETS)
+    datasets_metadata_path = os.path.join(temp_directory, ATTRS_FILENAME_DATASETS)
     with open(datasets_metadata_path) as f:
         datasets_metadata = json.load(f)
     datasets_metadata[0]["extension"] = "not_a_registered_datatype"
@@ -885,7 +892,7 @@ def test_export_history_ignore_errors_discards_missing_files(tmp_path):
     with store.DirectoryModelExportStore(tmp_path, app=app, export_files="copy", ignore_errors=True) as export_store:
         export_store.export_history(history)
 
-    datasets_attrs = json.loads((tmp_path / store.ATTRS_FILENAME_DATASETS).read_text())
+    datasets_attrs = json.loads((tmp_path / ATTRS_FILENAME_DATASETS).read_text())
     attrs_by_hid = {attrs["hid"]: attrs for attrs in datasets_attrs}
     assert attrs_by_hid[d1.hid]["state"] == model.Dataset.states.DISCARDED
     assert "file_name" not in attrs_by_hid[d1.hid]
@@ -1083,7 +1090,7 @@ def test_history_export_survives_mapping_failure(tmp_path, monkeypatch):
     ) as export_store:
         export_store.export_history(history)
 
-    assert os.path.exists(os.path.join(tmp_path, store.ATTRS_FILENAME_HISTORY))
+    assert os.path.exists(os.path.join(tmp_path, ATTRS_FILENAME_HISTORY))
     assert not os.path.exists(os.path.join(tmp_path, DATASETS_MAPPING_FILENAME))
 
 
@@ -1094,7 +1101,7 @@ def test_datasets_mapping_is_opt_in(tmp_path):
     with store.DirectoryModelExportStore(tmp_path, app=app, export_files="copy") as export_store:
         export_store.export_history(history)
 
-    assert os.path.exists(os.path.join(tmp_path, store.ATTRS_FILENAME_HISTORY))
+    assert os.path.exists(os.path.join(tmp_path, ATTRS_FILENAME_HISTORY))
     assert not os.path.exists(os.path.join(tmp_path, DATASETS_MAPPING_FILENAME))
 
 
@@ -1238,13 +1245,13 @@ def test_finalize_job_state():
     app, h, temp_directory, import_history = _setup_simple_export({"for_edit": False})
     u = h.user
 
-    with open(os.path.join(temp_directory, store.ATTRS_FILENAME_JOBS)) as f:
+    with open(os.path.join(temp_directory, ATTRS_FILENAME_JOBS)) as f:
         job_attrs = json.load(f)
 
     for job in job_attrs:
         job["state"] = "queued"
 
-    with open(os.path.join(temp_directory, store.ATTRS_FILENAME_JOBS), "w") as f:
+    with open(os.path.join(temp_directory, ATTRS_FILENAME_JOBS), "w") as f:
         json.dump(job_attrs, f)
 
     _perform_import_from_directory(temp_directory, app, u, import_history)
@@ -1261,7 +1268,7 @@ def test_import_traceback_handling():
     u = h.user
     traceback_message = "Oh no, a traceback here!!!"
 
-    with open(os.path.join(temp_directory, store.TRACEBACK), "w") as f:
+    with open(os.path.join(temp_directory, TRACEBACK), "w") as f:
         f.write(traceback_message)
 
     with pytest.raises(store.FileTracebackException) as exc:
@@ -1378,7 +1385,7 @@ def test_import_export_edit_datasets():
     u = h.user
 
     # Fabric editing metadata...
-    datasets_metadata_path = os.path.join(temp_directory, store.ATTRS_FILENAME_DATASETS)
+    datasets_metadata_path = os.path.join(temp_directory, ATTRS_FILENAME_DATASETS)
     with open(datasets_metadata_path) as f:
         datasets_metadata = json.load(f)
 
@@ -1424,8 +1431,8 @@ def test_import_export_edit_collection(tmp_path):
         export_store.add_dataset_collection(hc1)
 
     # Fabric editing metadata for collection...
-    collections_metadata_path = os.path.join(tmp_path, store.ATTRS_FILENAME_COLLECTIONS)
-    datasets_metadata_path = os.path.join(tmp_path, store.ATTRS_FILENAME_DATASETS)
+    collections_metadata_path = os.path.join(tmp_path, ATTRS_FILENAME_COLLECTIONS)
+    datasets_metadata_path = os.path.join(tmp_path, ATTRS_FILENAME_DATASETS)
     with open(collections_metadata_path) as f:
         hdcas_metadata = json.load(f)
 
@@ -1560,7 +1567,7 @@ def test_import_refuses_extra_files_outside_archive(tmp_path, extra_files_path):
     app.write_primary_file(d1, "cool primary file")
     with store.DirectoryModelExportStore(export_dir, app=app, export_files="copy") as export_store:
         export_store.add_dataset(d1)
-    attrs_path = export_dir / store.ATTRS_FILENAME_DATASETS
+    attrs_path = export_dir / ATTRS_FILENAME_DATASETS
     datasets_attrs = json.loads(attrs_path.read_text())
     datasets_attrs[0]["extra_files_path"] = extra_files_path(outside_dir, export_dir)
     attrs_path.write_text(json.dumps(datasets_attrs))
@@ -1800,7 +1807,7 @@ def _export_for_edit(directory, cat_job, *datasets):
 
 
 def _edit_dataset_attrs(directory, **attributes):
-    attrs_path = directory / store.ATTRS_FILENAME_DATASETS
+    attrs_path = directory / ATTRS_FILENAME_DATASETS
     datasets_attrs = json.loads(attrs_path.read_text())
     datasets_attrs[0].update(attributes)
     attrs_path.write_text(json.dumps(datasets_attrs))
@@ -1840,7 +1847,7 @@ def _forge_input_edit(directory, cat_job):
 
 def _forge_dataset_swap(directory, cat_job):
     _export_for_edit(directory, cat_job, cat_job.output)
-    dataset_attrs = json.loads((directory / store.ATTRS_FILENAME_DATASETS).read_text())[0]["dataset"]
+    dataset_attrs = json.loads((directory / ATTRS_FILENAME_DATASETS).read_text())[0]["dataset"]
     _edit_dataset_attrs(directory, dataset={**dataset_attrs, "id": cat_job.input.dataset.id})
 
 
@@ -1860,7 +1867,7 @@ def _forge_job_edit(directory, cat_job):
     other_job.state = model.Job.states.OK
     cat_job.app.add_and_commit(other_job)
     _export_for_edit(directory, cat_job, cat_job.output)
-    jobs_attrs_path = directory / store.ATTRS_FILENAME_JOBS
+    jobs_attrs_path = directory / ATTRS_FILENAME_JOBS
     jobs_attrs = json.loads(jobs_attrs_path.read_text())
     jobs_attrs[0]["id"] = other_job.id
     jobs_attrs_path.write_text(json.dumps(jobs_attrs))
@@ -1890,19 +1897,19 @@ def test_import_refuses_metadata_file_of_another_dataset(tmp_path, cat_job):
 
 def _forge_external_filename(directory, cat_job):
     _export_for_edit(directory, cat_job, cat_job.output)
-    dataset_attrs = json.loads((directory / store.ATTRS_FILENAME_DATASETS).read_text())[0]["dataset"]
+    dataset_attrs = json.loads((directory / ATTRS_FILENAME_DATASETS).read_text())[0]["dataset"]
     _edit_dataset_attrs(directory, dataset={**dataset_attrs, "external_filename": str(TEST_PATH_1)})
 
 
 def _forge_object_store_move(directory, cat_job):
     _export_for_edit(directory, cat_job, cat_job.output)
-    dataset_attrs = json.loads((directory / store.ATTRS_FILENAME_DATASETS).read_text())[0]["dataset"]
+    dataset_attrs = json.loads((directory / ATTRS_FILENAME_DATASETS).read_text())[0]["dataset"]
     _edit_dataset_attrs(directory, dataset={**dataset_attrs, "object_store_id": "other"})
 
 
 def _forge_uuid_change(directory, cat_job):
     _export_for_edit(directory, cat_job, cat_job.output)
-    dataset_attrs = json.loads((directory / store.ATTRS_FILENAME_DATASETS).read_text())[0]["dataset"]
+    dataset_attrs = json.loads((directory / ATTRS_FILENAME_DATASETS).read_text())[0]["dataset"]
     _edit_dataset_attrs(directory, dataset={**dataset_attrs, "uuid": str(uuid4())})
 
 
@@ -1963,7 +1970,7 @@ def _setup_simple_export(export_kwds):
 
 
 def _edit_exported_dataset_attrs(temp_directory, edit):
-    datasets_attrs_path = os.path.join(temp_directory, store.ATTRS_FILENAME_DATASETS)
+    datasets_attrs_path = os.path.join(temp_directory, ATTRS_FILENAME_DATASETS)
     with open(datasets_attrs_path) as f:
         datasets_attrs = json.load(f)
     edit(datasets_attrs)
