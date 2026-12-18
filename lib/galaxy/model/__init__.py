@@ -166,6 +166,10 @@ import galaxy.model.metadata
 import galaxy.security.passwords
 import galaxy.util
 from galaxy.datatypes.dataset_instance import UsesDatasetAndDatatype
+from galaxy.datatypes.metadata import (
+    FileParameter,
+    MetadataCollection,
+)
 from galaxy.files.templates import (
     FileSourceConfiguration,
     FileSourceTemplate,
@@ -281,6 +285,7 @@ if TYPE_CHECKING:
         ProvidesAppContext,
         ProvidesUserContext,
     )
+    from galaxy.model.store import SessionlessContext
     from galaxy.objectstore import (
         BaseObjectStore,
         ObjectStorePopulator,
@@ -5685,6 +5690,86 @@ def datatype_for_extension(extension, datatypes_registry=None) -> "Data":
     return datatypes_registry.get_datatype_by_extension_or_default(extension)
 
 
+class MappedMetadataCollection(MetadataCollection):
+    """The metadata of a dataset instance in the model, whose metadata files are rows in the database."""
+
+    def __init__(
+        self,
+        parent: "DatasetInstance",
+        session: Union["scoped_session", "SessionlessContext", None] = None,
+    ) -> None:
+        super().__init__(parent)
+        # Not a metadata element, so do not set it through MetadataCollection.__setattr__.
+        self.__dict__["_session"] = session
+
+    def _object_session(self):
+        return self._session or object_session(self.parent)
+
+    def _flag_modified(self) -> None:
+        flag_modified(self.parent, "_metadata")
+
+    def _metadata_file(self, value: int | str) -> "MetadataFile | None":
+        session = self._object_session()
+        if isinstance(value, int):
+            return session.get(MetadataFile, value)
+        # metadata_file.uuid is not unique in existing databases, use the oldest row so the result is
+        # deterministic.
+        stmt = select(MetadataFile).filter_by(uuid=value).order_by(MetadataFile.id).limit(1)
+        metadata_file = session.scalars(stmt).first()
+        if metadata_file:
+            return metadata_file
+        # If we've simultaneously copied the dataset and we've changed the datatype on the
+        # copy we may not have flushed the pending MetadataFile to the DB yet, so the
+        # select above may have missed it. Flush (NOT commit) so the pending INSERT is
+        # visible to the retry SELECT within this session without leaking every other
+        # pending change in the session to concurrent readers. Committing here caused
+        # https://github.com/galaxyproject/galaxy/issues/22194: a mid-loop wrap() inside
+        # JobWrapper.finish() flushed an intermedia expression.json's dataset's
+        # Dataset.state = OK to the DB before exec_after_process had replaced the file,
+        # exposing a globall inconsistent state to the workflow scheduler.
+        session.flush()
+        return session.scalars(stmt).first()
+
+    def _new_metadata_file(self, name: str, **kwds) -> "MetadataFile":
+        metadata_file = MetadataFile(name=name, dataset=self.parent, **kwds)
+        sa_session = object_session(self.parent)
+        if sa_session:
+            sa_session.add(metadata_file)
+        return metadata_file
+
+    def _copy_metadata_file(self, param: FileParameter, value):
+        value = param.wrap(value, self)
+        if value and not value.id:
+            # This is a new MetadataFile object, we're not copying to another dataset.
+            # Just use it.
+            return param.unwrap(value)
+        target = self.parent
+        if target is None:
+            return None
+        if value and (value.history_dataset is target or value.library_dataset is target):
+            # The MetadataFile already belongs to the target dataset, there is nothing to copy.
+            return param.unwrap(value)
+        target_dataset = target.dataset
+        assert target_dataset is not None
+        assert target_dataset.object_store is not None
+        if value and target_dataset.object_store.exists(target_dataset):
+            # Only copy MetadataFile if the target dataset has been created in an object store.
+            # All current datatypes re-generate MetadataFile objects when setting metadata,
+            # so this would ultimately get overwritten anyway.
+            session = self._object_session()
+            new_value = MetadataFile(dataset=target, name=param.spec.name)
+            # Set now, so the row is inserted complete instead of get_file_name() updating it after.
+            new_value.object_store_id = target_dataset.object_store_id
+            session.add(new_value)
+            if target_dataset.object_store.get_store_by(target_dataset) == "id":
+                # get_file_name() would commit the session to get an id. Only flush when the path needs one:
+                # the target may not be in a history yet (e.g. a job cache hit at submission).
+                session.flush()
+            new_value.update_from_file(value.get_file_name())
+            return param.unwrap(new_value)
+        return None
+
+
 class DatasetInstance(RepresentById, UsesCreateAndUpdateTime, UsesDatasetAndDatatype, _HasTable):
     """A base class for all 'dataset instances', HDAs, LDDAs, etc"""
 
@@ -5707,7 +5792,7 @@ class DatasetInstance(RepresentById, UsesCreateAndUpdateTime, UsesDatasetAndData
     implicitly_converted_parent_datasets: Mapped[list["ImplicitlyConvertedDatasetAssociation"]]
 
     validated_states = DatasetValidatedState
-    _metadata_collection: "galaxy.model.metadata.MetadataCollection"
+    _metadata_collection: MappedMetadataCollection
 
     def __init__(
         self,
@@ -5887,7 +5972,7 @@ class DatasetInstance(RepresentById, UsesCreateAndUpdateTime, UsesDatasetAndData
         # using weakref to store parent (to prevent circ ref),
         #   does a Session.clear() cause parent to be invalidated, while still copying over this non-database attribute?
         if not hasattr(self, "_metadata_collection") or self._metadata_collection.parent != self:
-            self._metadata_collection = galaxy.model.metadata.MetadataCollection(self)
+            self._metadata_collection = MappedMetadataCollection(self)
         return self._metadata_collection
 
     @metadata.setter
@@ -11675,6 +11760,15 @@ class MetadataFile(Base, StorableObject, Serializable, MetadataFileLocation):
     def dataset(self) -> Dataset | None:
         da = self.history_dataset or self.library_dataset
         return da.dataset if da is not None else None
+
+    def metadata_value(self) -> "MetadataFile | int | str":
+        # Store the id. A file without an id is in extended metadata mode, which has no session to push
+        # the id to: store its uuid if it is in a session, and the file itself if not, to serialize it.
+        if self.id:
+            return self.id
+        if object_session(self):
+            return str(self.uuid)
+        return self
 
     def purge(self, auth: ObjectStoreAuth | None = None) -> None:
         """Remove this metadata file from the object store and mark it purged.

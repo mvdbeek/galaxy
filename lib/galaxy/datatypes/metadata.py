@@ -26,10 +26,6 @@ from typing import (
 )
 from uuid import uuid4
 
-from sqlalchemy import select
-from sqlalchemy.orm import object_session
-from sqlalchemy.orm.attributes import flag_modified
-
 from galaxy.exceptions import RequestParameterInvalidException
 from galaxy.objectstore.dataset_files import MetadataFileLocation
 from galaxy.security.object_wrapper import sanitize_lists_to_string
@@ -47,28 +43,14 @@ from galaxy.util.json import (
 )
 
 if TYPE_CHECKING:
-    from sqlalchemy.orm import scoped_session
-
-    from galaxy.model import (
-        DatasetInstance,
-        MetadataFile,
-    )
+    from galaxy.model import DatasetInstance
     from galaxy.model.none_like import NoneDataset
-    from galaxy.model.store import SessionlessContext
 
 log = logging.getLogger(__name__)
 
 _json_encoder = SafeJsonEncoder(sort_keys=True)
 
 STATEMENTS = "__galaxy_statements__"  # this is the name of the property in a Datatype class where new metadata spec element Statements are stored
-
-
-def _metadata_file_class() -> type["MetadataFile"]:
-    # galaxy.model imports this module at module level (as galaxy.model.metadata), so
-    # importing galaxy.model here at module level would be circular.
-    from galaxy.model import MetadataFile
-
-    return MetadataFile
 
 
 class Statement:
@@ -104,15 +86,18 @@ class MetadataCollection(Mapping):
     to the real metadata which is stored as a Dictionary. This class
     handles processing the metadata elements when they are set and
     retrieved, returning default values in cases when metadata is not set.
+
+    It does not use the model: it writes metadata files as :class:`UnmappedMetadataFile`
+    objects, which Galaxy turns into ``galaxy.model.MetadataFile`` rows when it imports
+    the dataset, and cannot look up or copy metadata files stored in the database. The
+    metadata process sets metadata on datasets that are not model objects with it. Model
+    objects use ``galaxy.model.MappedMetadataCollection``.
     """
 
-    def __init__(
-        self,
-        parent: Union["DatasetInstance", "NoneDataset"],
-        session: Union["scoped_session", "SessionlessContext"] | None = None,
-    ) -> None:
+    def __init__(self, parent: Any) -> None:
+        # The parent is a DatasetInstance, a NoneDataset, or a stand-in for a dataset instance in
+        # the metadata process, galaxy.metadata.output_datasets.OutputDataset.
         self.parent = parent
-        self._session = session
         # initialize dict if needed
         assert self.parent is not None
         if self.parent._metadata is None:
@@ -135,11 +120,20 @@ class MetadataCollection(Mapping):
     def spec(self):
         return self.parent.datatype.metadata_spec
 
-    def _object_session(self, item):
-        return self._session if self._session else object_session(item)
-
     def _flag_modified(self) -> None:
-        flag_modified(self.parent, "_metadata")
+        """Tell the model that the metadata of the parent changed."""
+
+    def _metadata_file(self, value):
+        """Return the metadata file a stored id or uuid refers to."""
+        raise ValueError(f"Metadata file {value!r} can only be looked up in the database")
+
+    def _new_metadata_file(self, name: str, **kwds) -> MetadataFileLocation:
+        """Return a new metadata file of the parent, written to its object store."""
+        return UnmappedMetadataFile(self.parent, name=name, **kwds)
+
+    def _copy_metadata_file(self, param: "FileParameter", value):
+        """Return a copy of a metadata file of another dataset for the parent."""
+        raise NotImplementedError("Metadata files can only be copied between model objects")
 
     def __iter__(self) -> Iterator[Any]:
         yield from self.spec.keys()
@@ -173,8 +167,8 @@ class MetadataCollection(Mapping):
     def __getattr__(self, name):
         if name in self.spec:
             if name in self.parent._metadata:
-                return self.spec[name].wrap(self.parent._metadata[name], self._object_session(self.parent))
-            return self.spec[name].wrap(self.spec[name].default, self._object_session(self.parent))
+                return self.spec[name].wrap(self.parent._metadata[name], self)
+            return self.spec[name].wrap(self.spec[name].default, self)
         if name in self.parent._metadata:
             return self.parent._metadata[name]
         # Instead of raising an AttributeError for non-existing metadata, we return None
@@ -187,8 +181,6 @@ class MetadataCollection(Mapping):
             if class_attr.fset is None:
                 raise AttributeError(f"Property {name} does not have a setter")
             class_attr.fset(self, value)
-        elif name == "_session":
-            super().__setattr__(name, value)
         else:
             if name in self.spec:
                 self.parent._metadata[name] = self.spec[name].unwrap(value)
@@ -332,25 +324,6 @@ class MetadataCollection(Mapping):
         return None
 
 
-class UnmappedMetadataCollection(MetadataCollection):
-    """The metadata of a dataset that is not a model object.
-
-    The metadata process sets metadata on such datasets, so that it does not have to
-    import the model and SQLAlchemy. There is no session to look metadata files up
-    in, and no model attribute to flag as modified.
-    """
-
-    def __init__(self, parent: Any, session: Union["scoped_session", "SessionlessContext"] | None = None) -> None:
-        # The parent stands in for a DatasetInstance, e.g. galaxy.metadata.output_datasets.OutputDataset.
-        super().__init__(parent, session)
-
-    def _object_session(self, item):
-        return self._session
-
-    def _flag_modified(self) -> None:
-        pass
-
-
 class UnmappedMetadataFile(MetadataFileLocation):
     """A metadata file of a dataset that is not a model object, in place of ``galaxy.model.MetadataFile``.
 
@@ -442,7 +415,7 @@ class MetadataParameter:
         self.validate(value)
         return value
 
-    def wrap(self, value, session):
+    def wrap(self, value, collection: MetadataCollection | None):
         """
         Turns a value into its usable form.
         """
@@ -502,11 +475,11 @@ class MetadataElementSpec:
     def get(self, name, default=None):
         return self.__dict__.get(name, default)
 
-    def wrap(self, value, session):
+    def wrap(self, value, collection: MetadataCollection | None):
         """
         Turns a stored value into its usable form.
         """
-        return self.param.wrap(value, session)
+        return self.param.wrap(value, collection)
 
     def unwrap(self, value):
         """
@@ -548,7 +521,7 @@ class IntParameter(MetadataParameter):
         except (TypeError, ValueError):
             raise RequestParameterInvalidException(f"Expected an integer, got {value!r}")
 
-    def wrap(self, value, session):
+    def wrap(self, value, collection):
         # Values saved by older releases may still be stored as strings.
         try:
             return self.marshal(value)
@@ -592,7 +565,7 @@ class SelectParameter(MetadataParameter):
                 field.add_option(val, label, selected=False)
         return field
 
-    def wrap(self, value, session):
+    def wrap(self, value, collection):
         # do we really need this (wasteful)? - yes because we are not sure that
         # all existing selects have been stored previously as lists. Also this
         # will handle the case where defaults/no_values are specified and are
@@ -717,78 +690,19 @@ class FileParameter(MetadataParameter):
         other_values = other_values or {}
         return form_builder.TextField(self.spec.name, value=str(value.id))
 
-    def wrap(self, value, session):
-        # Checked first, so that metadata temp files do not need the model.
-        if value is None or isinstance(value, (MetadataTempFile, UnmappedMetadataFile)):
+    def wrap(self, value, collection: MetadataCollection | None):
+        if value is None or isinstance(value, (MetadataTempFile, MetadataFileLocation)):
             return value
-        metadata_file_class = _metadata_file_class()
-        if isinstance(value, metadata_file_class):
-            return value
-        if isinstance(value, int):
-            return session.get(metadata_file_class, value)
-        else:
-            # metadata_file.uuid is not unique in existing databases, use the oldest row so the result is
-            # deterministic.
-            stmt = select(metadata_file_class).filter_by(uuid=value).order_by(metadata_file_class.id).limit(1)
-            wrapped_value = session.scalars(stmt).first()
-            if wrapped_value:
-                return wrapped_value
-            else:
-                # If we've simultaneously copied the dataset and we've changed the datatype on the
-                # copy we may not have flushed the pending MetadataFile to the DB yet, so the
-                # select above may have missed it. Flush (NOT commit) so the pending INSERT is
-                # visible to the retry SELECT within this session without leaking every other
-                # pending change in the session to concurrent readers. Committing here caused
-                # https://github.com/galaxyproject/galaxy/issues/22194: a mid-loop wrap() inside
-                # JobWrapper.finish() flushed an intermedia expression.json's dataset's
-                # Dataset.state = OK to the DB before exec_after_process had replaced the file,
-                # exposing a globall inconsistent state to the workflow scheduler.
-                session.flush()
-            return session.scalars(stmt).first()
+        assert collection is not None, "Looking up a metadata file needs the metadata collection of its dataset"
+        return collection._metadata_file(value)
 
     def make_copy(self, value, target_context: MetadataCollection, source_context):
-        session = target_context._object_session(target_context.parent)
-        value = self.wrap(value, session=session)
-        if value and not value.id:
-            # This is a new MetadataFile object, we're not copying to another dataset.
-            # Just use it.
-            return self.unwrap(value)
-        if target_context.parent is None:
-            return None
-        target = target_context.parent
-        if value and (value.history_dataset is target or value.library_dataset is target):
-            # The MetadataFile already belongs to the target dataset, there is nothing to copy.
-            return self.unwrap(value)
-        target_dataset = target_context.parent.dataset
-        assert target_dataset is not None
-        assert target_dataset.object_store is not None
-        if value and target_dataset.object_store.exists(target_dataset):
-            # Only copy MetadataFile if the target dataset has been created in an object store.
-            # All current datatypes re-generate MetadataFile objects when setting metadata,
-            # so this would ultimately get overwritten anyway.
-            new_value = _metadata_file_class()(dataset=target_context.parent, name=self.spec.name)
-            # Set now, so the row is inserted complete instead of get_file_name() updating it after.
-            new_value.object_store_id = target_dataset.object_store_id
-            session.add(new_value)
-            if target_dataset.object_store.get_store_by(target_dataset) == "id":
-                # get_file_name() would commit the session to get an id. Only flush when the path needs one:
-                # the target may not be in a history yet (e.g. a job cache hit at submission).
-                session.flush()
-            new_value.update_from_file(value.get_file_name())
-            return self.unwrap(new_value)
-        return None
+        return target_context._copy_metadata_file(self, value)
 
     @classmethod
     def marshal(cls, value):
-        if value is None or isinstance(value, (MetadataTempFile, UnmappedMetadataFile)):
-            return value
-        if isinstance(value, _metadata_file_class()):
-            # We want to push value.id to the database, but need to skip this when no session is available,
-            # as in extended_metadata mode, so there we just accept MetadataFile.
-            # We will only serialize MetadataFile in this mode and not push to the database, so this is OK.
-            value = value.id or value
-            if not isinstance(value, int) and object_session(value):
-                value = str(value.uuid)
+        if isinstance(value, MetadataFileLocation):
+            return value.metadata_value()
         return value
 
     def from_external_value(self, value, parent, path_rewriter=None, metadata_tmp_files_dir: str | None = None):
@@ -823,7 +737,7 @@ class FileParameter(MetadataParameter):
         """
         if isinstance(value, MetadataTempFile):
             value = MetadataTempFile.to_JSON(value)
-        elif value is not None and isinstance(value, _metadata_file_class()):
+        elif isinstance(value, MetadataFileLocation) and not isinstance(value, UnmappedMetadataFile):
             value = value.id
         return value
 
@@ -832,13 +746,7 @@ class FileParameter(MetadataParameter):
         # Dataset) then use a MetadataFile and assume it is accessible. Otherwise use
         # a MetadataTempFile.
         if getattr(dataset.dataset, "object_store", False) and not metadata_tmp_files_dir:
-            if isinstance(dataset.metadata, UnmappedMetadataCollection):
-                return UnmappedMetadataFile(dataset, name=self.spec.name, **kwds)
-            mf = _metadata_file_class()(name=self.spec.name, dataset=dataset, **kwds)
-            sa_session = object_session(dataset)
-            if sa_session:
-                sa_session.add(mf)
-            return mf
+            return dataset.metadata._new_metadata_file(self.spec.name, **kwds)
         else:
             # we need to make a tmp file that is accessible to the head node,
             # we will be copying its contents into the MetadataFile objects filename after restoring from JSON
@@ -907,7 +815,6 @@ __all__ = (
     "Statement",
     "MetadataElement",
     "MetadataCollection",
-    "UnmappedMetadataCollection",
     "MetadataSpecCollection",
     "MetadataParameter",
     "MetadataElementSpec",

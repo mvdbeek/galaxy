@@ -1,13 +1,14 @@
 import json
+import sys
 from types import SimpleNamespace
 
 import pytest
 
-from galaxy.datatypes import metadata
 from galaxy.datatypes.binary import Bam
 from galaxy.datatypes.metadata import (
+    MetadataCollection,
     MetadataTempFile,
-    UnmappedMetadataCollection,
+    UnmappedMetadataFile,
 )
 
 
@@ -16,17 +17,14 @@ class PlainDataset:
         self.datatype = datatype
         self.dataset = SimpleNamespace(object_store=None)
         self._metadata = {}
-        self.metadata = UnmappedMetadataCollection(self)
+        self.metadata = MetadataCollection(self)
 
 
 @pytest.fixture(autouse=True)
 def no_model(monkeypatch):
-    def fail(*args, **kwds):
-        raise AssertionError("SQLAlchemy or the model used for a dataset that is not a model object")
-
-    monkeypatch.setattr(metadata, "object_session", fail)
-    monkeypatch.setattr(metadata, "flag_modified", fail)
-    monkeypatch.setattr(metadata, "_metadata_file_class", fail)
+    # The metadata process sets metadata on these datasets without importing the model.
+    for name in ("galaxy.model", "sqlalchemy", "sqlalchemy.orm"):
+        monkeypatch.setitem(sys.modules, name, None)
 
 
 def test_set_and_read_metadata():
@@ -54,3 +52,22 @@ def test_metadata_file_is_a_temp_file(tmp_path):
         "kwds": {},
     }
     assert index.get_file_name().startswith(str(tmp_path))
+
+
+def test_metadata_file_is_written_to_the_object_store():
+    dataset = PlainDataset(Bam())
+    dataset.dataset.object_store = object()
+    index = dataset.metadata.spec["bam_index"].param.new_file(dataset=dataset)
+    assert isinstance(index, UnmappedMetadataFile)
+    dataset.metadata.bam_index = index
+
+    assert dataset.metadata.bam_index is index
+    assert dataset._metadata["bam_index"] is index
+
+
+def test_stored_metadata_file_is_not_looked_up():
+    dataset = PlainDataset(Bam())
+    dataset._metadata["bam_index"] = 1
+
+    with pytest.raises(ValueError, match="can only be looked up in the database"):
+        _ = dataset.metadata.bam_index

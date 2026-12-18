@@ -228,6 +228,10 @@ class MetadataFileLocation:
         """The dataset whose metadata this is."""
         raise NotImplementedError()
 
+    def metadata_value(self) -> Any:
+        """The value that stores this file in the metadata of its dataset."""
+        return self
+
     def flush(self) -> None:
         """Give the metadata file an id, which an object store that stores by id names it by."""
         raise NotImplementedError("A metadata file without an id must be stored by uuid")

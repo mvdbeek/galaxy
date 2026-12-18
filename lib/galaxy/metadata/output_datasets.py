@@ -22,7 +22,7 @@ from typing import (
 
 from galaxy.datatypes.dataset_instance import UsesDatasetAndDatatype
 from galaxy.datatypes.metadata import (
-    UnmappedMetadataCollection,
+    MetadataCollection,
     UnmappedMetadataFile,
 )
 from galaxy.objectstore.dataset_files import DatasetFiles
@@ -145,7 +145,7 @@ class OutputDataset(UsesDatasetAndDatatype):
                 self.dataset.uuid = dataset_attrs[uuid_attribute]
         self._state: str | None = None
         self._metadata = dataset_attrs["metadata"]
-        self.metadata = UnmappedMetadataCollection(self)
+        self.metadata = MetadataCollection(self)
 
     @property
     def datatypes_registry(self) -> "Registry":

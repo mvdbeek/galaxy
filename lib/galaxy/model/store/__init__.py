@@ -71,7 +71,6 @@ from galaxy.files import (
 from galaxy.files.uris import stream_url_to_file
 from galaxy.model.base import ensure_object_added_to_session
 from galaxy.model.mapping import GalaxyModelMapping
-from galaxy.model.metadata import MetadataCollection
 from galaxy.model.orm.util import (
     add_object_to_object_session,
     add_object_to_session,
@@ -809,7 +808,7 @@ class ModelImportStore(metaclass=abc.ABCMeta):
                     metadata, dataset_instance, self.sa_session, self.import_options.editable_objects
                 )
                 if self.sessionless:
-                    dataset_instance._metadata_collection = MetadataCollection(
+                    dataset_instance._metadata_collection = model.MappedMetadataCollection(
                         dataset_instance, session=self.sa_session
                     )
                     dataset_instance._metadata = metadata
