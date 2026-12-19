@@ -8,7 +8,8 @@ environment, to check that both paths give Galaxy the same results.
 The results are compared as Galaxy reads them. The model stores of extended metadata are read
 through the ``...EditAttrs`` types the model store import validates them with, so attributes
 Galaxy does not import are left out. Metadata files are compared by their content, and so are
-the files of the datasets the job created. Those get new uuids and temporary ids on each path,
+the files and extra files of the datasets, which datatypes may rewrite when they set metadata.
+The datasets and other objects the job created get new uuids and temporary ids on each path,
 which are compared by the order they first appear in.
 
 The job directory and the files of the outputs, which datatypes may rewrite when they set
@@ -146,6 +147,14 @@ def read_results(job_directory: Path) -> Results:
     job_metadata = job_directory / metadata_params["job_metadata"]
     if job_metadata.exists():
         results["job_metadata"] = job_metadata.read_text()
+    if not (metadata_directory / "object_store_conf.json").exists():
+        # Datatypes may rewrite the files of the outputs when they set metadata.
+        for output_name, output in metadata_params["outputs"].items():
+            if output_path := output.get("filename_override"):
+                results[f"output_files/{output_name}"] = {
+                    "content": _content(output_path),
+                    "extra_files": _directory_contents(dataset_path_to_extra_path(output_path)),
+                }
     populated = metadata_directory / "outputs_populated"
     if populated.is_dir():
         model_store = ModelStoreDirectory(populated)
@@ -240,9 +249,11 @@ def _edited_attrs(filename: str, object_attrs: dict[str, Any]) -> Any:
             return _new_dataset_attrs(object_attrs)
         return object_attrs
     edited = EDIT_ATTRS_ADAPTERS[filename].validate_python(object_attrs)
-    if filename == ATTRS_FILENAME_DATASETS and "metadata" in edited and "dataset" in edited:
+    if filename == ATTRS_FILENAME_DATASETS and "dataset" in edited:
         dataset = OutputDatasetFile(edited["dataset"])
-        edited["metadata"] = _with_metadata_file_contents(edited["metadata"], dataset)
+        if "metadata" in edited:
+            edited["metadata"] = _with_metadata_file_contents(edited["metadata"], dataset)
+        edited["dataset"] = {**edited["dataset"], **_file_contents(dataset)}
     return edited
 
 
@@ -260,16 +271,31 @@ def _edited_collection_attrs(object_attrs: dict[str, Any]) -> Any:
 
 
 def _new_dataset_attrs(object_attrs: dict[str, Any]) -> dict[str, Any]:
-    """Return the attributes of a dataset the job created, with the content of its file and metadata files."""
+    """Return the attributes of a dataset the job created, with the content of its files and metadata files."""
     dataset = OutputDatasetFile(object_attrs["dataset"])
-    object_store = dataset.object_store
-    assert object_store is not None
-    content = _content(object_store.get_filename(dataset, sync_cache=False)) if object_store.exists(dataset) else None
     return {
         **object_attrs,
         "metadata": _with_metadata_file_contents(object_attrs.get("metadata"), dataset),
-        "dataset": {**object_attrs["dataset"], "content": content},
+        "dataset": {**object_attrs["dataset"], **_file_contents(dataset)},
     }
+
+
+def _file_contents(dataset: DatasetFiles) -> dict[str, Any]:
+    """Return the content of the file of ``dataset`` in the object store, and of its extra files."""
+    object_store = dataset.object_store
+    assert object_store is not None
+    content = _content(object_store.get_filename(dataset, sync_cache=False)) if object_store.exists(dataset) else None
+    return {"content": content, "extra_files": _directory_contents(dataset.get_extra_files_path(sync_cache=False))}
+
+
+def _directory_contents(directory: str) -> dict[str, str | None]:
+    """Return the content of the files in ``directory``, by their path in it."""
+    contents: dict[str, str | None] = {}
+    for root, _, filenames in os.walk(directory):
+        for filename in filenames:
+            path = os.path.join(root, filename)
+            contents[os.path.relpath(path, directory)] = _content(path)
+    return contents
 
 
 def _with_metadata_file_contents(value: Any, dataset: DatasetFiles) -> Any:

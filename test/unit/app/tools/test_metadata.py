@@ -91,6 +91,22 @@ SET_METADATA_WITH_WRONG_ELEMENT_IDENTIFIER = [
         "entry_point.set_metadata()"
     ),
 ]
+# Appends to the files of the outputs whose metadata is set without the model.
+SET_METADATA_WITH_WRONG_OUTPUT_FILE = [
+    sys.executable,
+    "-c",
+    (
+        "import galaxy.job_execution.set_metadata as entry_point; "
+        "from galaxy.metadata.set_metadata import JobOutputs; "
+        "set_metadata = JobOutputs.set_metadata\n"
+        "def set_metadata_and_append(self):\n"
+        "    set_metadata(self)\n"
+        "    for dataset in self.outputs.values():\n"
+        "        open(dataset.get_file_name(), 'a').write('appended')\n"
+        "JobOutputs.set_metadata = set_metadata_and_append\n"
+        "entry_point.set_metadata()"
+    ),
+]
 SET_METADATA_WITH_WRONG_FILE_SIZE = [
     sys.executable,
     "-c",
@@ -560,6 +576,19 @@ class TestMetadata(TestCase, tools_support.UsesTools):
             "outputs_populated/datasets_attrs.txt[0]/dataset/content",
             "outputs_populated/datasets_attrs.txt[1]/dataset/content",
         }
+
+    @pytest.mark.parametrize(
+        "metadata_strategy,name",
+        [
+            ("directory", "output_files/out_file1/content"),
+            ("extended", "outputs_populated/datasets_attrs.txt[0]/dataset/content"),
+        ],
+    )
+    def test_metadata_paths_comparison_reports_output_file_differences(self, metadata_strategy, name):
+        self._setup_metadata_output(metadata_strategy, "tabular", "1.tabular")
+
+        differences = self._compare_metadata_paths(SET_METADATA_WITH_WRONG_OUTPUT_FILE)
+        assert [difference["name"] for difference in differences] == [name]
 
     def test_metadata_without_model_fills_in_uploaded_output(self):
         self._setup_uploaded_output()
