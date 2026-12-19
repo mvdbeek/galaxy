@@ -49,6 +49,7 @@ from galaxy.exceptions import MessageException
 from galaxy.job_execution.compute_environment import dataset_path_to_extra_path
 from galaxy.job_execution.dataset_discovery import MaxDiscoveredFilesExceededError
 from galaxy.job_execution.output_collect import (
+    BaseJobContext,
     collect_dynamic_outputs,
     collect_primary_datasets,
     validate_unnamed_outputs,
@@ -490,6 +491,77 @@ class JobOutputsContext:
         if (command_line := read_command_line(self.tool_job_working_directory / "tool_script.sh")) is not None:
             job.command_line = command_line
 
+    def discover_outputs(
+        self,
+        job_context: BaseJobContext,
+        output_instances: dict[str, Any],
+        output_collections: dict[str, Any],
+        job: "Job | OutputJob | None",
+    ) -> bool:
+        """Discover the datasets and collection elements of the outputs with ``job_context``.
+
+        Return whether discovering them failed, which fails the job.
+        """
+        input_ext = json.loads(self.metadata_params["job_params"].get("__input_ext") or '"data"')
+        try:
+            if self.output_collection_security_error:
+                raise self.output_collection_security_error
+            collect_primary_datasets(
+                job_context,
+                output_instances,
+                input_ext=input_ext,
+            )
+            collect_dynamic_outputs(job_context, output_collections)
+        except (MaxDiscoveredFilesExceededError, JobOutputNameTooLongError, OutputCollectionSecurityError) as e:
+            log.warning("Job failed during extended metadata output discovery: %s", e)
+            self.final_job_state = JobState.ERROR
+            message: AnyJobMessage
+            if isinstance(e, OutputCollectionSecurityError):
+                message = OutputCollectionSecurityJobMessage(
+                    type="output_collection_security",
+                    desc=str(e),
+                    code_desc=None,
+                    error_level=StdioErrorLevel.FATAL,
+                )
+            else:
+                message = MaxDiscoveredFilesJobMessage(
+                    type="max_discovered_files",
+                    desc=str(e),
+                    code_desc=None,
+                    error_level=StdioErrorLevel.FATAL,
+                )
+            self.job_messages.append(message)
+            return True
+        except MessageException as e:
+            log.warning("Job failed during extended metadata output discovery: %s", e)
+            self.final_job_state = JobState.ERROR
+            self.job_messages.append(output_discovery_job_message(unicodify(e)))
+            return True
+        except Exception:
+            log.exception("Unexpected failure during extended metadata output discovery")
+            self.final_job_state = JobState.ERROR
+            if job:
+                job.traceback = unicodify(traceback.format_exc(), strip_null=True)
+            self.job_messages.append(output_discovery_job_message())
+            return True
+        return False
+
+    def record_unnamed_outputs(self, unnamed_outputs: list[dict[str, Any]], job_working_directory: StrPath) -> None:
+        """Record where the files of the datasets the job lists in its galaxy.json are, or that they are deferred."""
+        for unnamed_output_dict in unnamed_outputs:
+            destination = unnamed_output_dict["destination"]
+            elements = unnamed_output_dict["elements"]
+            destination_type = destination["type"]
+            if destination_type == "hdas":
+                for element in elements:
+                    object_id = element.get("object_id")
+                    if element.get("state") == "deferred":
+                        self.unnamed_is_deferred[object_id] = True
+                        continue
+                    filename = element.get("filename")
+                    if filename and object_id:
+                        self.unnamed_id_to_path[object_id] = os.path.join(job_working_directory, filename)
+
     def set_meta(self, dataset_instance, file_dict, set_meta_kwds, groom_directory_content=True) -> None:
         if not self.extended_metadata_collection:
             set_meta_kwds["metadata_tmp_files_dir"] = self.metadata_tmp_files_dir
@@ -737,65 +809,11 @@ def set_metadata_portable(
             klass = getattr(galaxy.model, output.get("model_class", "HistoryDatasetAssociation"))
             output_instances[name] = import_model_store.sa_session.query(klass).find(output["id"])
 
-        input_ext = json.loads(metadata_params["job_params"].get("__input_ext") or '"data"')
-        try:
-            if context.output_collection_security_error:
-                raise context.output_collection_security_error
-            collect_primary_datasets(
-                job_context,
-                output_instances,
-                input_ext=input_ext,
-            )
-            collect_dynamic_outputs(job_context, output_collections)
-        except (MaxDiscoveredFilesExceededError, JobOutputNameTooLongError, OutputCollectionSecurityError) as e:
-            log.warning("Job failed during extended metadata output discovery: %s", e)
-            discovery_failed = True
-            context.final_job_state = Job.states.ERROR
-            message: AnyJobMessage
-            if isinstance(e, OutputCollectionSecurityError):
-                message = OutputCollectionSecurityJobMessage(
-                    type="output_collection_security",
-                    desc=str(e),
-                    code_desc=None,
-                    error_level=StdioErrorLevel.FATAL,
-                )
-            else:
-                message = MaxDiscoveredFilesJobMessage(
-                    type="max_discovered_files",
-                    desc=str(e),
-                    code_desc=None,
-                    error_level=StdioErrorLevel.FATAL,
-                )
-            context.job_messages.append(message)
-        except MessageException as e:
-            log.warning("Job failed during extended metadata output discovery: %s", e)
-            discovery_failed = True
-            context.final_job_state = Job.states.ERROR
-            context.job_messages.append(output_discovery_job_message(unicodify(e)))
-        except Exception:
-            log.exception("Unexpected failure during extended metadata output discovery")
-            discovery_failed = True
-            context.final_job_state = Job.states.ERROR
-            if job:
-                job.traceback = unicodify(traceback.format_exc(), strip_null=True)
-            context.job_messages.append(output_discovery_job_message())
-
+        discovery_failed = context.discover_outputs(job_context, output_instances, output_collections, job)
         if job:
             context.finish_job(job)
 
-    for unnamed_output_dict in unnamed_outputs:
-        destination = unnamed_output_dict["destination"]
-        elements = unnamed_output_dict["elements"]
-        destination_type = destination["type"]
-        if destination_type == "hdas":
-            for element in elements:
-                object_id = element.get("object_id")
-                if element.get("state") == "deferred":
-                    context.unnamed_is_deferred[object_id] = True
-                    continue
-                filename = element.get("filename")
-                if filename and object_id:
-                    context.unnamed_id_to_path[object_id] = os.path.join(job_context.job_working_directory, filename)
+    context.record_unnamed_outputs(unnamed_outputs, job_context.job_working_directory)
 
     set_meta_kwds = None
     for output_name, output_dict in outputs.items():
