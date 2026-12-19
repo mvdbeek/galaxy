@@ -965,11 +965,12 @@ def load_job_outputs(tool_job_working_directory: Path) -> JobOutputs:
         may_create_datasets = _ensure_supported_discovery(
             tool_job_working_directory, metadata_params, tool_provided_metadata
         )
+    output_collection_security_error = None
     try:
         ensure_output_paths_in_job_directory(tool_job_working_directory, metadata_params)
     except OutputCollectionSecurityError as e:
-        # set_metadata_portable fails the job's outputs with a job message.
-        raise UnsupportedOutputError(str(e)) from e
+        # Setting their metadata fails the job's outputs, and discovering outputs the job with a job message.
+        output_collection_security_error = e
 
     metadata_tmp_files_dir = job_metadata_directory(tool_job_working_directory)
     # Legacy handling for datatypes that don't pass metadata_tmp_files_dir from set_meta kwargs
@@ -988,6 +989,7 @@ def load_job_outputs(tool_job_working_directory: Path) -> JobOutputs:
         metadata_tmp_files_dir=metadata_tmp_files_dir,
         extended_metadata_collection=extended_metadata_collection,
         object_store=object_store,
+        output_collection_security_error=output_collection_security_error,
     )
     if not extended_metadata_collection:
         return JobOutputs(context, output_datasets)

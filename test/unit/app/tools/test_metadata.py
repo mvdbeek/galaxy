@@ -635,6 +635,28 @@ class TestMetadata(TestCase, tools_support.UsesTools):
 
         self._assert_metadata_set_without_importing_model("out_file1")
 
+    def test_metadata_without_model_fails_output_linking_outside_job_directory(self):
+        self.app.config.metadata_strategy = "extended"
+        source_file_name = os.path.join(galaxy_directory(), "test/functional/tools/for_workflows/cat.xml")
+        self._init_tool_for_path(source_file_name)
+        output_dataset = self._create_output_dataset(extension="txt")
+        self.app.model.session.commit()
+        # The job wrote its output as a link to a file outside its directory.
+        outside = os.path.join(self.test_directory, "outside.txt")
+        self._write_file(outside, "outside\n")
+        output_path = os.path.join(self.tool_working_directory, "out_file1.dat")
+        self.metadata_command({"out_file1": output_dataset}, false_paths={"out_file1": output_path})
+        os.symlink(outside, output_path)
+        self._write_job_files()
+
+        assert self._compare_metadata_paths() == []
+        succeeded, message = self._metadata_result("out_file1")
+        assert not succeeded and "outside" in message
+        with open(os.path.join(self.job_working_directory, "metadata", "outputs_populated", "jobs_attrs.txt")) as f:
+            (job_attrs,) = json.load(f)
+        assert job_attrs["state"] == "error"
+        assert [message["type"] for message in job_attrs["job_messages"]] == ["output_collection_security"]
+
     def test_metadata_without_model_sets_composite_output_metadata(self):
         self._setup_composite_output()
 
