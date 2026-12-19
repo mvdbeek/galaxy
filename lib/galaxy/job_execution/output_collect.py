@@ -13,18 +13,20 @@ from typing import (
 )
 
 from galaxy.exceptions import RequestParameterInvalidException
-from galaxy.job_execution.model_discovery import (
+from galaxy.job_execution.dataset_discovery import (
     get_required_item,
     MaxDiscoveredFilesExceededError,
     MetadataSourceProvider as AbstractMetadataSourceProvider,
     ModelPersistenceContext,
     PermissionProvider as AbstractPermissionProvider,
     persist_elements_to_folder,
-    persist_elements_to_hdca,
     persist_hdas,
     resolve_discovered_extension,
-    SessionlessModelPersistenceContext,
     UNSET,
+)
+from galaxy.job_execution.model_discovery import (
+    persist_elements_to_hdca,
+    SessionlessModelPersistenceContext,
 )
 from galaxy.job_execution.output_format import resolve_format_source
 from galaxy.model import (
@@ -444,7 +446,7 @@ def collect_primary_datasets(job_context: BaseJobContext, output: dict[str, Data
             ext = fields_match.ext
             if ext == "input":
                 ext = input_ext
-            ext = resolve_discovered_extension(ext.lower(), filename)
+            ext = resolve_discovered_extension(ext.lower(), filename, job_context.datatypes_registry)
             dbkey = fields_match.dbkey
             if dbkey == INPUT_DBKEY_TOKEN:
                 dbkey = job_context.input_dbkey

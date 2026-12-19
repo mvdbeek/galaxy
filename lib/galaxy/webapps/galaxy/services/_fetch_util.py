@@ -7,10 +7,8 @@ from galaxy.actions.library import (
 )
 from galaxy.exceptions import RequestParameterInvalidException
 from galaxy.files.uris import validate_non_local
-from galaxy.job_execution.model_discovery import (
-    get_required_item,
-    replace_request_syntax_sugar,
-)
+from galaxy.job_execution.dataset_discovery import get_required_item
+from galaxy.job_execution.model_discovery import replace_request_syntax_sugar
 from galaxy.managers.context import ProvidesUserContext
 from galaxy.tools.actions.upload_common import validate_datatype_extension
 from galaxy.util import (

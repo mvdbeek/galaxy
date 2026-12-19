@@ -55,6 +55,7 @@ from galaxy.exceptions import (
 )
 from galaxy.job_execution import output_collect
 from galaxy.job_execution.compute_environment import dataset_path_to_extra_path
+from galaxy.job_execution.model_discovery import ModelBackedPersistenceContext
 from galaxy.job_execution.output_collect import (
     BaseJobContext,
     MetadataSourceProvider,
@@ -1144,7 +1145,7 @@ class _Options(Bunch):
     refresh: str
 
 
-class JobContext(BaseJobContext):
+class JobContext(ModelBackedPersistenceContext, BaseJobContext):
     def __init__(
         self,
         tool: "Tool",

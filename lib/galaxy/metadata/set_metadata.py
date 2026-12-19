@@ -47,7 +47,7 @@ from galaxy.datatypes.metadata import (
 )
 from galaxy.exceptions import MessageException
 from galaxy.job_execution.compute_environment import dataset_path_to_extra_path
-from galaxy.job_execution.model_discovery import MaxDiscoveredFilesExceededError
+from galaxy.job_execution.dataset_discovery import MaxDiscoveredFilesExceededError
 from galaxy.job_execution.output_collect import (
     collect_dynamic_outputs,
     collect_primary_datasets,

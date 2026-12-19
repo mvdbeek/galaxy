@@ -68,10 +68,8 @@ from galaxy.job_execution.compute_environment import (
     remote_evaluation_paths,
     SharedComputeEnvironment,
 )
+from galaxy.job_execution.dataset_discovery import MaxDiscoveredFilesExceededError
 from galaxy.job_execution.datasets import DatasetPath
-from galaxy.job_execution.model_discovery import (
-    MaxDiscoveredFilesExceededError,
-)
 from galaxy.job_execution.output_collect import (
     escape_preserving_wildcards,
     PermissionProvider,
