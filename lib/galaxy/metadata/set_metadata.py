@@ -17,6 +17,7 @@ import logging
 import os
 import sys
 import traceback
+from collections.abc import Iterator
 from dataclasses import (
     dataclass,
     field,
@@ -1094,13 +1095,26 @@ def _ensure_supported_unnamed_outputs(
         for output in metadata_params["outputs"].values()
         if output.get("model_class", "HistoryDatasetAssociation") == "HistoryDatasetAssociation"
     }
+    output_collection_ids = {
+        output_collection["id"]
+        for output_collection in metadata_params["output_collections"].values()
+        if output_collection["model_class"] == "HistoryDatasetCollectionAssociation"
+    }
     creates_datasets = False
     for unnamed_output in unnamed_outputs:
-        if unnamed_output.get("destination", {}).get("type") != "hdas":
-            raise UnsupportedOutputError("The job provided datasets for a collection or a library")
-        for element in unnamed_output.get("elements", []):
-            if "elements" in element:
-                raise UnsupportedOutputError("The job provided nested datasets")
+        destination = unnamed_output.get("destination", {})
+        destination_type = destination.get("type")
+        if destination_type == "hdca":
+            if destination.get("object_id") not in output_collection_ids:
+                raise UnsupportedOutputError("The job provided datasets for a collection that is not among its outputs")
+            # The datasets of the elements are new.
+            creates_datasets = True
+        elif destination_type != "hdas":
+            raise UnsupportedOutputError("The job provided datasets for a library")
+        elements = unnamed_output.get("elements", [])
+        if destination_type == "hdas" and any("elements" in element for element in elements):
+            raise UnsupportedOutputError("The job provided nested datasets")
+        for element in _unnamed_output_datasets(elements):
             object_id = element.get("object_id")
             if object_id is None:
                 creates_datasets = True
@@ -1111,6 +1125,15 @@ def _ensure_supported_unnamed_outputs(
             if element.get("link_data_only"):
                 raise UnsupportedOutputError("The job provided a dataset to link to")
     return creates_datasets
+
+
+def _unnamed_output_datasets(elements: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
+    """Return the datasets among the elements of an unnamed output, and among the elements of those."""
+    for element in elements:
+        if "elements" in element:
+            yield from _unnamed_output_datasets(element["elements"])
+        else:
+            yield element
 
 
 def _is_default_dataset_collector(description: dict[str, Any]) -> bool:

@@ -567,6 +567,24 @@ class TestMetadata(TestCase, tools_support.UsesTools):
         assert self._compare_metadata_paths() == []
         assert self._metadata_result("out_file1") == [True, "Metadata has been set successfully"]
 
+    def test_metadata_without_model_populates_fetched_collection(self):
+        self._setup_fetched_collection()
+
+        assert self._compare_metadata_paths() == []
+        with open(
+            os.path.join(self.job_working_directory, "metadata", "outputs_populated", "collections_attrs.txt")
+        ) as f:
+            (collection_attrs,) = json.load(f)
+        collection = collection_attrs["collection"]
+        assert collection["populated_state"] == "ok"
+        assert [element["element_identifier"] for element in collection["elements"]] == ["forward", "reverse"]
+
+    @pytest.mark.skipif(sys.version_info < (3, 15), reason="The metadata process imports lazily from Python 3.15")
+    def test_fetched_collection_metadata_does_not_import_model(self):
+        self._setup_fetched_collection()
+
+        self._assert_metadata_set_without_importing_model()
+
     @pytest.mark.skipif(sys.version_info < (3, 15), reason="The metadata process imports lazily from Python 3.15")
     @pytest.mark.parametrize("metadata_strategy", ["directory", "extended"])
     def test_metadata_does_not_import_model(self, metadata_strategy):
@@ -1142,6 +1160,28 @@ class TestMetadata(TestCase, tools_support.UsesTools):
         }
         self._write_galaxy_json(
             json.dumps({"__unnamed_outputs": [{"destination": {"type": "hdas"}, "elements": [element]}]})
+        )
+        self._write_job_files()
+
+    def _setup_fetched_collection(self):
+        """Set up a job that lists the files it fetched for its output collection in its galaxy.json."""
+        self.app.config.metadata_strategy = "extended"
+        source_file_name = os.path.join(galaxy_directory(), "test/functional/tools/for_workflows/cat.xml")
+        self._init_tool_for_path(source_file_name)
+        self.tool.uses_tool_provided_metadata = True
+        self.tool.allows_unnamed_outputs = True
+        collection = model.DatasetCollection(collection_type="paired", populated=False)
+        output_collection = self._create_output_dataset_collection(collection=collection, name="pair")
+        self.metadata_command({}, {"output0": output_collection})
+        elements = []
+        for identifier, filename in (("forward", "1.tabular"), ("reverse", "2.tabular")):
+            shutil.copy(os.path.join(galaxy_directory(), "test-data", filename), self.tool_working_directory)
+            elements.append({"name": identifier, "ext": "tabular", "dbkey": "hg19", "filename": filename})
+        destination = {"type": "hdca", "object_id": output_collection.id}
+        self._write_galaxy_json(
+            json.dumps(
+                {"__unnamed_outputs": [{"destination": destination, "collection_type": "paired", "elements": elements}]}
+            )
         )
         self._write_job_files()
 

@@ -757,8 +757,12 @@ class OutputsJobContext(MetadataProcessJobContext, BaseJobContext):
     def create_hdca(self, name: str, structure: Any) -> Any:
         raise NotImplementedError("Creating collections needs the model")
 
-    def get_hdca(self, object_id: Any) -> Any:
-        raise NotImplementedError("Populating collections needs the model")
+    def get_hdca(self, object_id: Any) -> OutputHistoryCollection:
+        # load_job_outputs only lets jobs populate their output collections.
+        hdca = self._output_collections_by_id[int(object_id)]
+        # As SessionlessJobContext, add the collection the job populates to the model store.
+        self.add_dataset_collection(hdca)
+        return hdca
 
     def add_dataset_collection(self, collection: OutputHistoryCollection | OutputCollection) -> None:
         # As SessionlessJobContext adds a collection with its datasets.

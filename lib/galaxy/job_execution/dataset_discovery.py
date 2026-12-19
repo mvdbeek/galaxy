@@ -826,6 +826,49 @@ def get_required_item(from_dict, key, message):
     return from_dict[key]
 
 
+def persist_elements_to_hdca(
+    model_persistence_context: ModelPersistenceContext,
+    elements,
+    hdca,
+    collector=None,
+):
+    discovered_files: list[DiscoveredResult] = []
+
+    collection = hdca.collection
+    root_collection_builder = model_persistence_context.new_collection_builder(collection)
+
+    def add_to_discovered_files(elements, parent_identifiers=None, collection_builder=None):
+        if collection_builder is None:
+            collection_builder = root_collection_builder
+
+        parent_identifiers = parent_identifiers or []
+        for element in elements:
+            if "elements" in element:
+                element_collection_builder = collection_builder.get_level(
+                    element["name"],
+                    row=element.get("row"),
+                )
+                add_to_discovered_files(
+                    element["elements"],
+                    parent_identifiers + [element["name"]],
+                    collection_builder=element_collection_builder,
+                )
+            else:
+                discovered_file = discovered_file_for_element(
+                    element, model_persistence_context, parent_identifiers, collector=collector
+                )
+                discovered_files.append(discovered_file)
+
+    add_to_discovered_files(elements)
+
+    model_persistence_context.populate_collection_elements(
+        collection,
+        root_collection_builder,
+        discovered_files,
+    )
+    root_collection_builder.populate()
+
+
 def discovered_file_for_element(
     dataset,
     model_persistence_context: ModelPersistenceContext,

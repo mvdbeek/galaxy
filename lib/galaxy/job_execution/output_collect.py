@@ -19,11 +19,11 @@ from galaxy.job_execution.dataset_discovery import (
     ModelPersistenceContext,
     PermissionProvider as AbstractPermissionProvider,
     persist_elements_to_folder,
+    persist_elements_to_hdca,
     persist_hdas,
     resolve_discovered_extension,
     UNSET,
 )
-from galaxy.job_execution.model_discovery import persist_elements_to_hdca
 from galaxy.job_execution.output_format import resolve_format_source
 from galaxy.model.dataset_collections.structure import UninitializedTree
 from galaxy.schema.states import (
@@ -285,7 +285,12 @@ class BaseJobContext(ModelPersistenceContext):
     def create_hdca(self, name: str, structure: UninitializedTree) -> "HistoryDatasetCollectionAssociation": ...
 
     @abc.abstractmethod
-    def get_hdca(self, object_id) -> "HistoryDatasetCollectionAssociation": ...
+    def get_hdca(self, object_id) -> Any:
+        """Return the history collection created before the job that the job populates.
+
+        It is a model object, or with :class:`galaxy.metadata.output_datasets.OutputsJobContext` an output
+        collection of the metadata process that stands in for one.
+        """
 
     @abc.abstractmethod
     def get_library_folder(self, destination: dict[str, Any]) -> "LibraryFolder": ...
