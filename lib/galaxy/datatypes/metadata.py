@@ -41,6 +41,11 @@ from galaxy.util.json import (
     safe_dumps,
     SafeJsonEncoder,
 )
+from galaxy.util.model_store_serialization import (
+    IdEncoder,
+    SerializationOptions,
+    serialize_metadata_file,
+)
 
 if TYPE_CHECKING:
     from galaxy.model import DatasetInstance
@@ -347,9 +352,8 @@ class UnmappedMetadataFile(MetadataFileLocation):
     def dataset(self):
         return self.history_dataset.dataset
 
-    def serialize(self) -> dict[str, Any]:
-        """Return the attributes of the file, as ``MetadataFile.serialize`` exports them for editing."""
-        return {"model_class": "MetadataFile", "encoded_id": self.temp_id, "uuid": self.uuid}
+    def serialize(self, id_encoder: IdEncoder, serialization_options: SerializationOptions) -> dict[str, Any]:
+        return serialize_metadata_file(self, id_encoder, serialization_options)
 
 
 class MetadataSpecCollection(OrderedDict):

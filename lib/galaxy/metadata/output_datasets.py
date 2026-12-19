@@ -18,7 +18,6 @@ import os
 from decimal import Decimal
 from typing import (
     Any,
-    cast,
     ClassVar,
     Generic,
     overload,
@@ -56,9 +55,17 @@ from galaxy.util.model_store_directory import (
     ATTRS_FILENAME_LIBRARIES,
     ATTRS_FILENAME_LIBRARY_FOLDERS,
     DatasetEditAttrs,
-    DatasetHashEditAttrs,
-    DatasetSourceEditAttrs,
     ModelStoreDirectory,
+)
+from galaxy.util.model_store_serialization import (
+    IdEncoder,
+    SerializationOptions,
+    serialize_dataset,
+    serialize_dataset_hash,
+    serialize_dataset_source,
+    serialize_dataset_source_hash,
+    serialize_history_dataset,
+    serialize_metadata,
 )
 
 if TYPE_CHECKING:
@@ -103,6 +110,74 @@ class ExportedAttribute(Generic[T]):
         stand_in._attrs[self.name] = value
 
 
+class OutputDatasetHash:
+    """A hash of the file of a job output, in place of :class:`galaxy.model.DatasetHash`."""
+
+    def __init__(
+        self, hash_function: str, hash_value: str, extra_files_path: str | None = None, id: int | None = None
+    ) -> None:
+        self.id = id
+        self.hash_function = hash_function
+        self.hash_value = hash_value
+        self.extra_files_path = extra_files_path
+
+    @classmethod
+    def from_attrs(cls, attrs: dict[str, Any]) -> Self:
+        return cls(attrs["hash_function"], attrs["hash_value"], attrs.get("extra_files_path"), attrs.get("id"))
+
+    def serialize(self, id_encoder: IdEncoder, serialization_options: SerializationOptions) -> dict[str, Any]:
+        return serialize_dataset_hash(self, id_encoder, serialization_options)
+
+
+class OutputDatasetSourceHash:
+    """A hash of a source of a job output, in place of :class:`galaxy.model.DatasetSourceHash`."""
+
+    def __init__(self, hash_function: str, hash_value: str, id: int | None = None) -> None:
+        self.id = id
+        self.hash_function = hash_function
+        self.hash_value = hash_value
+
+    def serialize(self, id_encoder: IdEncoder, serialization_options: SerializationOptions) -> dict[str, Any]:
+        return serialize_dataset_source_hash(self, id_encoder, serialization_options)
+
+
+class OutputDatasetSource:
+    """A source of the file of a job output, in place of :class:`galaxy.model.DatasetSource`."""
+
+    def __init__(
+        self,
+        source_uri: str,
+        transform: list[dict[str, Any]] | None = None,
+        requested_transform: list[dict[str, Any]] | None = None,
+        extra_files_path: str | None = None,
+        hashes: list[OutputDatasetSourceHash] | None = None,
+        id: int | None = None,
+    ) -> None:
+        self.id = id
+        self.source_uri = source_uri
+        self.transform = transform
+        self.requested_transform = requested_transform
+        self.extra_files_path = extra_files_path
+        self.hashes = hashes or []
+
+    @classmethod
+    def from_attrs(cls, attrs: dict[str, Any]) -> Self:
+        hashes = [
+            OutputDatasetSourceHash(h["hash_function"], h["hash_value"], h.get("id")) for h in attrs.get("hashes", [])
+        ]
+        return cls(
+            attrs["source_uri"],
+            attrs.get("transform"),
+            attrs.get("requested_transform"),
+            attrs.get("extra_files_path"),
+            hashes,
+            attrs.get("id"),
+        )
+
+    def serialize(self, id_encoder: IdEncoder, serialization_options: SerializationOptions) -> dict[str, Any]:
+        return serialize_dataset_source(self, id_encoder, serialization_options)
+
+
 class OutputDatasetFile(DatasetFiles):
     """The file of a job output, in place of :class:`galaxy.model.Dataset`."""
 
@@ -119,22 +194,23 @@ class OutputDatasetFile(DatasetFiles):
     total_size = ExportedAttribute[Decimal | int | None](None)
     created_from_basename = ExportedAttribute[str | None](None)
     uuid = ExportedAttribute[str | None](None)
-    hashes = ExportedAttribute[list[DatasetHashEditAttrs]]([])
-    sources = ExportedAttribute[list[DatasetSourceEditAttrs]]([])
 
     def __init__(self, dataset_attrs: dict[str, Any]) -> None:
         # Galaxy exports more, which it does not import.
-        self._attrs = {key: value for key, value in dataset_attrs.items() if key in DatasetEditAttrs.__annotations__}
+        self._attrs = {
+            key: value
+            for key, value in dataset_attrs.items()
+            if key in DatasetEditAttrs.__annotations__ and key not in ("hashes", "sources")
+        }
+        self.hashes = [OutputDatasetHash.from_attrs(attrs) for attrs in dataset_attrs.get("hashes", [])]
+        self.sources = [OutputDatasetSource.from_attrs(attrs) for attrs in dataset_attrs.get("sources", [])]
         self._extra_files_path: str | None = None
         self.external_extra_files_path: str | None = None
         self.deleted = False
         self.purged = False
 
-    def serialize(self) -> DatasetEditAttrs:
-        """Return the attributes of the dataset that Galaxy imports for an output."""
-        # set_size measures the sizes as Decimal, as the model stores them.
-        sizes = {name: int(size) for name in ("file_size", "total_size") if (size := self._attrs.get(name)) is not None}
-        return cast(DatasetEditAttrs, {**self._attrs, **sizes})
+    def serialize(self, id_encoder: IdEncoder, serialization_options: SerializationOptions) -> dict[str, Any]:
+        return serialize_dataset(self, id_encoder, serialization_options)
 
 
 class OutputDataset(UsesDatasetAndDatatype):
@@ -142,6 +218,8 @@ class OutputDataset(UsesDatasetAndDatatype):
 
     states = DatasetState
     creating_job = None
+    history = None
+    copied_from_history_dataset_association = None
 
     id = ExportedAttribute[int]()
     name = ExportedAttribute[str | None]()
@@ -156,6 +234,10 @@ class OutputDataset(UsesDatasetAndDatatype):
     tool_version = ExportedAttribute[str | None](None)
     validated_state = ExportedAttribute[str]()
     validated_state_message = ExportedAttribute[str | None](None)
+    hid = ExportedAttribute[int | None](None)
+    annotation = ExportedAttribute[str | None]("")
+    create_time = ExportedAttribute[str | None](None)
+    update_time = ExportedAttribute[str | None](None)
 
     def __init__(self, dataset_attrs: dict[str, Any], datatypes_registry: "Registry") -> None:
         self._attrs = dict(dataset_attrs)
@@ -177,6 +259,9 @@ class OutputDataset(UsesDatasetAndDatatype):
     def datatypes_registry(self) -> "Registry":
         return self._datatypes_registry
 
+    def make_tag_string_list(self) -> list[str]:
+        return list(self._attrs.get("tags") or [])
+
     @property
     def state(self) -> str | None:
         return self._state or self.dataset.state
@@ -194,18 +279,13 @@ class OutputDataset(UsesDatasetAndDatatype):
     def get_file_name(self, sync_cache: bool = True, auth: Any = None) -> str:
         return self.dataset.get_file_name(sync_cache=sync_cache, auth=auth)
 
-    def serialize(self) -> dict[str, Any]:
-        """Return the attributes of the output, as ``HistoryDatasetAssociation.serialize`` exports them for editing."""
-        return {
-            **self._attrs,
-            "state": self.state,
-            "dataset_uuid": str(self.dataset.uuid) if self.dataset.uuid else None,
-            "metadata": {
-                name: value.serialize() if isinstance(value, UnmappedMetadataFile) else value
-                for name, value in self.metadata.items()
-            },
-            "dataset": self.dataset.serialize(),
-        }
+    def serialize(self, id_encoder: IdEncoder, serialization_options: SerializationOptions) -> dict[str, Any]:
+        """Return the attributes of the dataset, as ``HistoryDatasetAssociation.serialize`` exports them.
+
+        The attributes Galaxy exported for an output are written back with them.
+        """
+        metadata = serialize_metadata(self.metadata, UnmappedMetadataFile, id_encoder, serialization_options)
+        return {**self._attrs, **serialize_history_dataset(self, metadata, id_encoder, serialization_options)}
 
 
 class OutputJob(JobStreams):
@@ -279,8 +359,24 @@ def _with_imported_job_io(
     }
 
 
+class _UnusedIdEncoder:
+    """Objects exported for editing keep their ids, and new objects get temporary ones, so no id is encoded."""
+
+    def encode_id(self, obj_id: Any, kind: str | None = None) -> str:
+        raise NotImplementedError("The metadata process exports objects for editing")
+
+
+_UNUSED_ID_ENCODER = _UnusedIdEncoder()
+
+
 class OutputsExportStore:
     """Write the outputs and their job as the model store Galaxy imports after the job."""
+
+    # As set_metadata_portable sets up DirectoryModelExportStore.
+    serialization_options = SerializationOptions(
+        for_edit=True, serialize_dataset_objects=True, strip_metadata_files=False
+    )
+    id_encoder: IdEncoder = _UNUSED_ID_ENCODER
 
     def __init__(self, export_directory: str, job: OutputJob) -> None:
         os.makedirs(export_directory, exist_ok=True)
@@ -300,7 +396,10 @@ class OutputsExportStore:
 
     def finalize(self, export_job: bool = False) -> None:
         """Write the model store, with the job if it created one of the datasets or ``export_job`` is set."""
-        datasets_attrs = [dataset.serialize() for dataset in self.included_datasets.values()]
+        id_encoder, serialization_options = self.id_encoder, self.serialization_options
+        datasets_attrs = [
+            dataset.serialize(id_encoder, serialization_options) for dataset in self.included_datasets.values()
+        ]
         # Like DirectoryModelExportStore, export the job if it created one of the datasets.
         output_ids = {output_id for output_ids in self.job.output_dataset_mapping.values() for output_id in output_ids}
         if not export_job:
@@ -362,21 +461,13 @@ class OutputsJobContext(MetadataProcessJobContext, BaseJobContext):
     def get_hda(self, object_id: int) -> OutputDataset | None:
         return self._outputs_by_id.get(object_id)
 
-    def new_dataset_source(self, source_dict: dict[str, Any]) -> DatasetSourceEditAttrs:
-        return {
-            "source_uri": source_dict["source_uri"],
-            "transform": source_dict.get("transform"),
-            "requested_transform": source_dict.get("requested_transform"),
-            "extra_files_path": None,
-            "hashes": [],
-        }
+    def new_dataset_source(self, source_dict: dict[str, Any]) -> OutputDatasetSource:
+        return OutputDatasetSource(
+            source_dict["source_uri"], source_dict.get("transform"), source_dict.get("requested_transform")
+        )
 
-    def new_dataset_hash(self, hash_dict: dict[str, Any]) -> DatasetHashEditAttrs:
-        return {
-            "hash_function": hash_dict["hash_function"],
-            "hash_value": hash_dict["hash_value"],
-            "extra_files_path": None,
-        }
+    def new_dataset_hash(self, hash_dict: dict[str, Any]) -> OutputDatasetHash:
+        return OutputDatasetHash(hash_dict["hash_function"], hash_dict["hash_value"])
 
     def new_history_dataset(
         self, extension: str, designation: Any, visible: Any, dbkey: Any, creating_job_id: Any

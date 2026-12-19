@@ -276,6 +276,17 @@ from galaxy.util.hash_util import (
 from galaxy.util.job_output_paths import check_job_io_name_length
 from galaxy.util.json import safe_loads
 from galaxy.util.model_store_directory import ATTRS_FILENAME_HISTORY
+from galaxy.util.model_store_serialization import (
+    SerializationOptions as SerializationOptions,
+    serialize_dataset,
+    serialize_dataset_hash,
+    serialize_dataset_source,
+    serialize_dataset_source_hash,
+    serialize_history_dataset,
+    serialize_library_dataset,
+    serialize_metadata,
+    serialize_metadata_file,
+)
 from galaxy.util.sanitize_html import sanitize_html
 from galaxy.util.user_input import validate_password_str
 
@@ -513,69 +524,6 @@ class HasTags(Dictifiable):
     @property
     def auto_propagated_tags(self):
         return [t for t in self.tags if t.user_tname in AUTO_PROPAGATED_TAGS]
-
-
-class SerializeFilesHandler(Protocol):
-    def serialize_files(self, dataset: "DatasetInstance", as_dict: dict[str, Any]) -> None:
-        pass
-
-
-class SerializationOptions:
-    def __init__(
-        self,
-        for_edit: bool,
-        serialize_dataset_objects: bool | None = None,
-        serialize_files_handler: SerializeFilesHandler | None = None,
-        strip_metadata_files: bool | None = None,
-        ignore_errors: bool | None = False,
-    ) -> None:
-        self.for_edit = for_edit
-        if serialize_dataset_objects is None:
-            serialize_dataset_objects = for_edit
-        self.serialize_dataset_objects = serialize_dataset_objects
-        self.serialize_files_handler = serialize_files_handler
-        if strip_metadata_files is None:
-            # If we're editing datasets - keep MetadataFile(s) in tact. For pure export
-            # expect metadata tool to be rerun.
-            strip_metadata_files = not for_edit
-        self.strip_metadata_files = strip_metadata_files
-        # When True, serializers emit best-effort output for histories whose imports left
-        # unresolved references (orphan ImplicitCollectionJobsJobAssociation rows, null-id
-        # job param refs) instead of raising. Intended for background archival exports.
-        self.ignore_errors = ignore_errors
-
-    def attach_identifier(self, id_encoder, obj, ret_val):
-        if self.for_edit and obj.id:
-            ret_val["id"] = obj.id
-        elif obj.id:
-            ret_val["encoded_id"] = id_encoder.encode_id(obj.id, kind="model_export")
-        else:
-            if not hasattr(obj, "temp_id"):
-                obj.temp_id = uuid4().hex
-            ret_val["encoded_id"] = obj.temp_id
-
-    def get_identifier(self, id_encoder, obj):
-        if self.for_edit and obj.id:
-            return obj.id
-        elif obj.id:
-            return id_encoder.encode_id(obj.id, kind="model_export")
-        else:
-            if not hasattr(obj, "temp_id"):
-                obj.temp_id = uuid4().hex
-            return obj.temp_id
-
-    def get_identifier_for_id(self, id_encoder, obj_id):
-        if not obj_id:
-            if self.ignore_errors:
-                return obj_id
-            raise NotImplementedError()
-        if self.for_edit:
-            return obj_id
-        return id_encoder.encode_id(obj_id, kind="model_export")
-
-    def serialize_files(self, dataset, as_dict):
-        if self.serialize_files_handler is not None:
-            self.serialize_files_handler.serialize_files(dataset, as_dict)
 
 
 class Serializable(RepresentById):
@@ -5348,29 +5296,7 @@ class Dataset(Base, StorableObject, Serializable, DatasetFiles):
         return False
 
     def _serialize(self, id_encoder, serialization_options):
-        # serialize Dataset objects only for jobs that can actually modify these models.
-        assert serialization_options.serialize_dataset_objects
-
-        def to_int(n) -> int | None:
-            return int(n) if n is not None else None
-
-        rval = dict_for(
-            self,
-            state=self.state,
-            deleted=self.deleted,
-            purged=self.purged,
-            external_filename=self.external_filename,
-            _extra_files_path=self._extra_files_path,
-            file_size=to_int(self.file_size),
-            object_store_id=self.object_store_id,
-            total_size=to_int(self.total_size),
-            created_from_basename=self.created_from_basename,
-            uuid=str(self.uuid or "") or None,
-            hashes=[h.serialize(id_encoder, serialization_options) for h in self.hashes],
-            sources=[s.serialize(id_encoder, serialization_options) for s in self.sources],
-        )
-        serialization_options.attach_identifier(id_encoder, self, rval)
-        return rval
+        return serialize_dataset(self, id_encoder, serialization_options)
 
     def touch_collection_update_time(self, supports_skip_locked=None):
         """
@@ -5582,16 +5508,7 @@ class DatasetSource(Base, Dictifiable, Serializable):
     ]  # TODO: implement to_dict and add hashes...
 
     def _serialize(self, id_encoder, serialization_options):
-        rval = dict_for(
-            self,
-            source_uri=self.source_uri,
-            extra_files_path=self.extra_files_path,
-            transform=self.transform,
-            requested_transform=self.requested_transform,
-            hashes=[h.serialize(id_encoder, serialization_options) for h in self.hashes],
-        )
-        serialization_options.attach_identifier(id_encoder, self, rval)
-        return rval
+        return serialize_dataset_source(self, id_encoder, serialization_options)
 
     def copy(self) -> "DatasetSource":
         new_source = DatasetSource()
@@ -5622,13 +5539,7 @@ class DatasetSourceHash(Base, Serializable, HasHashFunctionName):
     source: Mapped[Optional["DatasetSource"]] = relationship(back_populates="hashes")
 
     def _serialize(self, id_encoder, serialization_options):
-        rval = dict_for(
-            self,
-            hash_function=self.hash_function,
-            hash_value=self.hash_value,
-        )
-        serialization_options.attach_identifier(id_encoder, self, rval)
-        return rval
+        return serialize_dataset_source_hash(self, id_encoder, serialization_options)
 
     def copy(self) -> "DatasetSourceHash":
         new_hash = DatasetSourceHash()
@@ -5650,14 +5561,7 @@ class DatasetHash(Base, Dictifiable, Serializable, HasHashFunctionName):
     dict_element_visible_keys = ["id", "hash_function", "hash_value", "extra_files_path"]
 
     def _serialize(self, id_encoder, serialization_options):
-        rval = dict_for(
-            self,
-            hash_function=self.hash_function,
-            hash_value=self.hash_value,
-            extra_files_path=self.extra_files_path,
-        )
-        serialization_options.attach_identifier(id_encoder, self, rval)
-        return rval
+        return serialize_dataset_hash(self, id_encoder, serialization_options)
 
     def copy(self) -> "DatasetHash":
         new_hash = DatasetHash()
@@ -6404,47 +6308,6 @@ class DatasetInstance(RepresentById, UsesCreateAndUpdateTime, UsesDatasetAndData
 
         return msg
 
-    def _serialize(self, id_encoder, serialization_options):
-        metadata = _prepare_metadata_for_serialization(id_encoder, serialization_options, self.metadata)
-        rval = dict_for(
-            self,
-            create_time=self.create_time.__str__(),
-            update_time=self.update_time.__str__(),
-            name=unicodify(self.name),
-            info=unicodify(self.info),
-            blurb=self.blurb,
-            peek=self.peek,
-            extension=self.extension,
-            metadata=metadata,
-            designation=self.designation,
-            deleted=self.deleted,
-            visible=self.visible,
-            dataset_uuid=(lambda uuid: str(uuid) if uuid else None)(self.dataset.uuid),
-            validated_state=self.validated_state,
-            validated_state_message=self.validated_state_message,
-        )
-
-        serialization_options.attach_identifier(id_encoder, self, rval)
-        return rval
-
-    def _handle_serialize_files(self, id_encoder, serialization_options, rval):
-        if serialization_options.serialize_dataset_objects:
-            rval["dataset"] = self.dataset.serialize(id_encoder, serialization_options)
-        else:
-            serialization_options.serialize_files(self, rval)
-            file_metadata = {}
-            dataset = self.dataset
-            hashes = dataset.hashes
-            if hashes:
-                file_metadata["hashes"] = [h.serialize(id_encoder, serialization_options) for h in hashes]
-            if dataset.created_from_basename is not None:
-                file_metadata["created_from_basename"] = dataset.created_from_basename
-            sources = dataset.sources
-            if sources:
-                file_metadata["sources"] = [s.serialize(id_encoder, serialization_options) for s in sources]
-
-            rval["file_metadata"] = file_metadata
-
 
 class HistoryDatasetAssociation(DatasetInstance, HasTags, UsesAnnotations, HasName, Serializable):
     """
@@ -6784,26 +6647,8 @@ class HistoryDatasetAssociation(DatasetInstance, HasTags, UsesAnnotations, HasNa
         return rval
 
     def _serialize(self, id_encoder, serialization_options):
-        rval = super()._serialize(id_encoder, serialization_options)
-        rval["state"] = self.state
-        rval["hid"] = self.hid
-        rval["annotation"] = unicodify(getattr(self, "annotation", ""))
-        rval["tags"] = self.make_tag_string_list()
-        rval["tool_version"] = self.tool_version
-        if self.history:
-            rval["history_encoded_id"] = serialization_options.get_identifier(id_encoder, self.history)
-
-        # Handle copied_from_history_dataset_association information...
-        copied_from_history_dataset_association_chain = []
-        src_hda = self
-        while src_hda.copied_from_history_dataset_association:
-            src_hda = src_hda.copied_from_history_dataset_association
-            copied_from_history_dataset_association_chain.append(
-                serialization_options.get_identifier(id_encoder, src_hda)
-            )
-        rval["copied_from_history_dataset_association_id_chain"] = copied_from_history_dataset_association_chain
-        self._handle_serialize_files(id_encoder, serialization_options, rval)
-        return rval
+        metadata = serialize_metadata(self.metadata, MetadataFile, id_encoder, serialization_options)
+        return serialize_history_dataset(self, metadata, id_encoder, serialization_options)
 
     def to_dict(self, view="collection", expose_dataset_path=False):
         """
@@ -7427,9 +7272,8 @@ class LibraryDatasetDatasetAssociation(DatasetInstance, HasName, Serializable):
         return self.dataset.has_manage_permissions_roles(security_agent)
 
     def _serialize(self, id_encoder, serialization_options):
-        rval = super()._serialize(id_encoder, serialization_options)
-        self._handle_serialize_files(id_encoder, serialization_options, rval)
-        return rval
+        metadata = serialize_metadata(self.metadata, MetadataFile, id_encoder, serialization_options)
+        return serialize_library_dataset(self, metadata, id_encoder, serialization_options)
 
     def to_dict(self, view="collection"):
         # Since this class is a proxy to rather complex attributes we want to
@@ -11812,10 +11656,7 @@ class MetadataFile(Base, StorableObject, Serializable, MetadataFileLocation):
         return os.path.abspath(os.path.join(path, f"metadata_{self.id}.dat"))
 
     def _serialize(self, id_encoder, serialization_options):
-        as_dict = dict_for(self)
-        serialization_options.attach_identifier(id_encoder, self, as_dict)
-        as_dict["uuid"] = str(self.uuid or "") or None
-        return as_dict
+        return serialize_metadata_file(self, id_encoder, serialization_options)
 
 
 class FormDefinition(Base, Dictifiable, RepresentById):
@@ -13348,22 +13189,6 @@ def copy_list(lst, *args, **kwds):
         return lst
     else:
         return [el.copy(*args, **kwds) for el in lst]
-
-
-def _prepare_metadata_for_serialization(id_encoder, serialization_options, metadata):
-    """Prepare metatdata for exporting."""
-    processed_metadata = {}
-    for name, value in metadata.items():
-        # Metadata files are not needed for export because they can be
-        # regenerated.
-        if isinstance(value, MetadataFile):
-            if serialization_options.strip_metadata_files:
-                continue
-            else:
-                value = value.serialize(id_encoder, serialization_options)
-        processed_metadata[name] = value
-
-    return processed_metadata
 
 
 # The following CleanupEvent* models could be defined as tables only;

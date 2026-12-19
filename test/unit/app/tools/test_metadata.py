@@ -19,6 +19,7 @@ from galaxy.metadata.output_datasets import (
     ExportedAttribute,
     load_output_datasets,
     OutputDatasetFile,
+    OutputsExportStore,
     UnsupportedOutputError,
 )
 from galaxy.metadata.set_metadata import load_job_metadata
@@ -70,7 +71,7 @@ SET_METADATA_WITH_WRONG_FILE_SIZE = [
         "import galaxy.job_execution.set_metadata as entry_point; "
         "from galaxy.metadata.output_datasets import OutputDatasetFile; "
         "serialize = OutputDatasetFile.serialize; "
-        "OutputDatasetFile.serialize = lambda self: {**serialize(self), 'file_size': 1}; "
+        "OutputDatasetFile.serialize = lambda self, *args: {**serialize(self, *args), 'file_size': 1}; "
         "entry_point.set_metadata()"
     ),
 ]
@@ -143,18 +144,19 @@ def test_load_output_datasets():
 
 def test_output_dataset_file_writes_back_what_galaxy_imports():
     exported = {name for name, value in vars(OutputDatasetFile).items() if isinstance(value, ExportedAttribute)}
-    assert exported == set(DatasetEditAttrs.__annotations__)
+    # The hashes and sources are objects that serialize themselves.
+    assert exported | {"hashes", "sources"} == set(DatasetEditAttrs.__annotations__)
 
     dataset = load_output_datasets([_output_dataset_attrs()], OUTPUTS, example_datatype_registry_for_sample())[
         "out_file1"
     ].dataset
     dataset.file_size = Decimal(12)
-    serialized = dataset.serialize()
+    serialized = dataset.serialize(OutputsExportStore.id_encoder, OutputsExportStore.serialization_options)
     assert serialized["file_size"] == 12
     edited = dataset_instance_edit_attrs.validate_python(
         {"model_class": "HistoryDatasetAssociation", "id": 1, "dataset": serialized}
     )
-    assert edited["dataset"] == serialized
+    assert edited["dataset"] == {key: serialized[key] for key in DatasetEditAttrs.__annotations__ if key in serialized}
 
 
 @pytest.mark.parametrize(
