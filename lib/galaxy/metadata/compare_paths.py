@@ -233,6 +233,8 @@ def _metadata_temp_file_content(value: Any) -> Any:
 
 
 def _edited_attrs(filename: str, object_attrs: dict[str, Any]) -> Any:
+    if filename == ATTRS_FILENAME_COLLECTIONS:
+        return _edited_collection_attrs(object_attrs)
     if "id" not in object_attrs:
         if filename == ATTRS_FILENAME_DATASETS and "dataset" in object_attrs:
             return _new_dataset_attrs(object_attrs)
@@ -242,6 +244,19 @@ def _edited_attrs(filename: str, object_attrs: dict[str, Any]) -> Any:
         dataset = OutputDatasetFile(edited["dataset"])
         edited["metadata"] = _with_metadata_file_contents(edited["metadata"], dataset)
     return edited
+
+
+def _edited_collection_attrs(object_attrs: dict[str, Any]) -> Any:
+    """Return what Galaxy imports of a history collection or a collection, with the elements of the collection."""
+    if "collection" in object_attrs:
+        collection_attrs = _edited_collection_attrs(object_attrs["collection"])
+        if "id" in object_attrs:
+            # Galaxy edits the collection of a history collection it has, and not the history collection.
+            return {"id": object_attrs["id"], "collection": collection_attrs}
+        return {**object_attrs, "collection": collection_attrs}
+    if "id" in object_attrs:
+        return EDIT_ATTRS_ADAPTERS[ATTRS_FILENAME_COLLECTIONS].validate_python(object_attrs)
+    return object_attrs
 
 
 def _new_dataset_attrs(object_attrs: dict[str, Any]) -> dict[str, Any]:

@@ -38,8 +38,13 @@ from galaxy.job_execution.output_collect import (
 )
 from galaxy.objectstore.dataset_files import DatasetFiles
 from galaxy.schema.states import (
+    DatasetCollectionPopulatedState,
     DatasetState,
     JobState,
+)
+from galaxy.tool_util.dataset_collections.builder import (
+    BoundCollectionBuilder,
+    CollectionClasses,
 )
 from galaxy.tool_util.job_streams import JobStreams
 from galaxy.tool_util.output_checker import AnyJobMessage
@@ -63,10 +68,13 @@ from galaxy.util.model_store_serialization import (
     IdEncoder,
     SerializationOptions,
     serialize_dataset,
+    serialize_dataset_collection,
+    serialize_dataset_collection_element,
     serialize_dataset_hash,
     serialize_dataset_source,
     serialize_dataset_source_hash,
     serialize_history_dataset,
+    serialize_history_dataset_collection,
     serialize_metadata,
 )
 
@@ -222,6 +230,8 @@ class OutputDataset(UsesDatasetAndDatatype):
     creating_job = None
     history = None
     copied_from_history_dataset_association = None
+    # Galaxy's import of the job's inputs does not connect the datasets they were converted from.
+    implicitly_converted_parent_datasets = ()
 
     # A new dataset has no id.
     id = ExportedAttribute[int | None](None)
@@ -286,6 +296,11 @@ class OutputDataset(UsesDatasetAndDatatype):
         return list(self._attrs.get("tags") or [])
 
     @property
+    def has_metadata_files(self) -> bool:
+        """Whether Galaxy exported the dataset with metadata files, which the stand-in cannot copy."""
+        return _has_metadata_file(self._attrs.get("metadata"))
+
+    @property
     def state(self) -> str | None:
         return self._state or self.dataset.state
 
@@ -311,10 +326,195 @@ class OutputDataset(UsesDatasetAndDatatype):
         return {**self._attrs, **serialize_history_dataset(self, metadata, id_encoder, serialization_options)}
 
 
+class OutputCollectionElement:
+    """An element of a collection of job outputs, in place of :class:`galaxy.model.DatasetCollectionElement`."""
+
+    # A new element has no id.
+    id = None
+
+    def __init__(
+        self,
+        element: "OutputDataset | OutputCollection",
+        element_identifier: str,
+        columns: Any = None,
+        element_index: int | None = None,
+    ) -> None:
+        self.element_object = element
+        self.element_identifier = element_identifier
+        self.columns = columns
+        self.element_index = element_index
+        self.collection: OutputCollection | None = None
+
+    @property
+    def child_collection(self) -> "OutputCollection | None":
+        element = self.element_object
+        return element if isinstance(element, OutputCollection) else None
+
+    @property
+    def hda(self) -> OutputDataset | None:
+        element = self.element_object
+        return element if isinstance(element, OutputDataset) else None
+
+    @property
+    def element_type(self) -> str:
+        return "dataset_collection" if self.child_collection else "hda"
+
+    @property
+    def is_collection(self) -> bool:
+        return self.child_collection is not None
+
+    @property
+    def dataset_instance(self) -> OutputDataset:
+        element = self.element_object
+        if not isinstance(element, OutputDataset):
+            raise AttributeError("Nested collection has no associated dataset_instance.")
+        return element
+
+    @property
+    def dataset_instances(self) -> list[OutputDataset]:
+        element = self.element_object
+        return element.dataset_instances if isinstance(element, OutputCollection) else [element]
+
+    def serialize(self, id_encoder: IdEncoder, serialization_options: SerializationOptions) -> dict[str, Any]:
+        return serialize_dataset_collection_element(self, id_encoder, serialization_options)
+
+
+class OutputCollection:
+    """A collection of job outputs, in place of :class:`galaxy.model.DatasetCollection`."""
+
+    populated_states = DatasetCollectionPopulatedState
+
+    def __init__(
+        self,
+        collection_type: str | None = None,
+        populated_state: str | None = None,
+        populated_state_message: str | None = None,
+        fields: Any = None,
+        column_definitions: Any = None,
+        id: int | None = None,
+    ) -> None:
+        # A new collection has no id. Like the model's, its populated state is unset until it is persisted.
+        self.id = id
+        self.collection_type = collection_type
+        self.populated_state = populated_state
+        self.populated_state_message = populated_state_message
+        self.fields = fields
+        self.column_definitions = column_definitions
+        self.elements: list[OutputCollectionElement] = []
+        self.element_count: int | None = None
+
+    @classmethod
+    def from_attrs(cls, attrs: dict[str, Any]) -> Self:
+        """Return the collection, without its elements, which discovering them replaces."""
+        return cls(
+            attrs["type"],
+            attrs.get("populated_state"),
+            attrs.get("populated_state_message"),
+            column_definitions=attrs.get("column_definitions"),
+            id=attrs.get("id"),
+        )
+
+    @property
+    def has_subcollections(self) -> bool:
+        return ":" in (self.collection_type or "")
+
+    @property
+    def populated(self) -> bool:
+        top_level_populated = self.populated_state == self.populated_states.OK
+        if top_level_populated and self.has_subcollections:
+            return all(e.child_collection and e.child_collection.populated for e in self.elements)
+        return top_level_populated
+
+    def mark_as_populated(self) -> None:
+        self.populated_state = self.populated_states.OK
+
+    def handle_population_failed(self, message: str) -> None:
+        self.populated_state = self.populated_states.FAILED
+        self.populated_state_message = message
+
+    @property
+    def dataset_instances(self) -> list[OutputDataset]:
+        return [instance for element in self.elements for instance in element.dataset_instances]
+
+    def serialize(self, id_encoder: IdEncoder, serialization_options: SerializationOptions) -> dict[str, Any]:
+        return serialize_dataset_collection(self, id_encoder, serialization_options)
+
+
+def _new_output_collection_element(element: Any, element_identifier: str, columns: Any = None) -> Any:
+    return OutputCollectionElement(element, element_identifier, columns)
+
+
+def _add_output_collection_element(element: Any, collection: Any) -> None:
+    element.collection = collection
+    collection.elements.append(element)
+
+
+# The classes collection builders build output collections of.
+OUTPUT_COLLECTION_CLASSES = CollectionClasses(
+    collection=OutputCollection,
+    element=_new_output_collection_element,
+    add_element=_add_output_collection_element,
+)
+
+
+class OutputHistoryCollection:
+    """An output collection of a job, in place of :class:`galaxy.model.HistoryDatasetCollectionAssociation`."""
+
+    history = None
+    copied_from_history_dataset_collection_association = None
+    implicit_input_collections: tuple[()] = ()
+    implicit_collection_jobs = None
+
+    def __init__(self, attrs: dict[str, Any], collection: OutputCollection) -> None:
+        self._attrs = dict(attrs)
+        self.collection = collection
+
+    @property
+    def id(self) -> int | None:
+        return self._attrs.get("id")
+
+    @property
+    def name(self) -> str | None:
+        return self._attrs.get("display_name")
+
+    @property
+    def hid(self) -> int | None:
+        return self._attrs.get("hid")
+
+    @property
+    def implicit_output_name(self) -> str | None:
+        return self._attrs.get("implicit_output_name")
+
+    @property
+    def state(self) -> str:
+        # As the model's, whatever the state of the collection.
+        return "ok"
+
+    def display_name(self) -> str | None:
+        return self.name
+
+    @property
+    def populated(self) -> bool:
+        return self.collection.populated
+
+    @property
+    def dataset_instances(self) -> list[OutputDataset]:
+        return self.collection.dataset_instances
+
+    def make_tag_string_list(self) -> list[str]:
+        return list(self._attrs.get("tags") or [])
+
+    def serialize(self, id_encoder: IdEncoder, serialization_options: SerializationOptions) -> dict[str, Any]:
+        """Return the attributes of the collection, written back with those Galaxy exported for it."""
+        return {**self._attrs, **serialize_history_dataset_collection(self, id_encoder, serialization_options)}
+
+
 class OutputJob(JobStreams):
     """The job of the outputs, in place of a :class:`galaxy.model.Job`."""
 
     states = JobState
+    # load_job_outputs leaves jobs whose outputs need their input collections to the model.
+    input_dataset_collections = ()
 
     id = ExportedAttribute[int]()
     state = ExportedAttribute[str]()
@@ -328,6 +528,7 @@ class OutputJob(JobStreams):
     object_store_id = ExportedAttribute[str | None](None)
     # The ids of the job's inputs and outputs, by input and output name.
     input_dataset_mapping = ExportedAttribute[dict[str, list[int]]]()
+    input_dataset_collection_mapping = ExportedAttribute[dict[str, list[int]]]()
     output_dataset_mapping = ExportedAttribute[dict[str, list[int]]]()
     # Galaxy does not export them, so its import leaves them unset.
     object_store_id_overrides: dict[str, str | None] | None = None
@@ -423,10 +624,14 @@ class OutputsExportStore:
         self.directory = ModelStoreDirectory(export_directory)
         self.job = job
         self.included_datasets: dict[int, OutputDataset] = {}
+        self.included_collections: dict[int, OutputHistoryCollection | OutputCollection] = {}
         self.job_output_dataset_associations: dict[Any, dict[str, OutputDataset]] = {}
 
     def add_dataset(self, dataset: OutputDataset) -> None:
         self.included_datasets[id(dataset)] = dataset
+
+    def add_dataset_collection(self, collection: OutputHistoryCollection | OutputCollection) -> None:
+        self.included_collections[id(collection)] = collection
 
     def add_job_output_dataset_associations(self, job_id: Any, name: str, dataset_instance: OutputDataset) -> None:
         self.job_output_dataset_associations.setdefault(job_id, {})[name] = dataset_instance
@@ -447,6 +652,9 @@ class OutputsExportStore:
         datasets_attrs = [
             dataset.serialize(id_encoder, serialization_options) for dataset in self.included_datasets.values()
         ]
+        collections_attrs = [
+            collection.serialize(id_encoder, serialization_options) for collection in self.included_collections.values()
+        ]
         jobs_attrs = job_output_associations_attrs(
             self.job_output_dataset_associations,
             lambda dataset: serialization_options.get_identifier(id_encoder, dataset),
@@ -464,7 +672,7 @@ class OutputsExportStore:
             ATTRS_FILENAME_DATASETS_PROVENANCE: [],
             ATTRS_FILENAME_LIBRARIES: [],
             ATTRS_FILENAME_LIBRARY_FOLDERS: [],
-            ATTRS_FILENAME_COLLECTIONS: [],
+            ATTRS_FILENAME_COLLECTIONS: collections_attrs,
             ATTRS_FILENAME_CONVERSIONS: [],
             ATTRS_FILENAME_JOBS: jobs_attrs,
             ATTRS_FILENAME_IMPLICIT_COLLECTION_JOBS: [],
@@ -491,6 +699,7 @@ class OutputsJobContext(MetadataProcessJobContext, BaseJobContext):
         metadata_params: dict[str, Any],
         tool_provided_metadata: BaseToolProvidedMetadata,
         outputs: dict[str, OutputDataset],
+        output_collections: dict[str, "OutputHistoryCollection | OutputCollection"],
         inputs: dict[str, OutputDataset],
         job: OutputJob,
         export_store: "OutputsExportStore",
@@ -503,6 +712,11 @@ class OutputsJobContext(MetadataProcessJobContext, BaseJobContext):
             metadata_params, tool_provided_metadata, final_job_state, metadata_params.get("max_discovered_files"), job
         )
         self._outputs_by_id = {output.id: output for output in outputs.values()}
+        self._output_collections_by_id = {
+            collection.id: collection
+            for collection in output_collections.values()
+            if isinstance(collection, OutputHistoryCollection)
+        }
         self._inputs = inputs
         self._datatypes_registry = datatypes_registry
         self.export_store = export_store
@@ -537,14 +751,20 @@ class OutputsJobContext(MetadataProcessJobContext, BaseJobContext):
     def new_library_dataset(self, library_folder: Any, name: Any, extension: str, dbkey: Any) -> Any:
         raise NotImplementedError("Creating datasets needs the model")
 
-    def new_collection_builder(self, collection: Any) -> Any:
-        raise NotImplementedError("Populating collections needs the model")
+    def new_collection_builder(self, collection: OutputCollection) -> BoundCollectionBuilder:
+        return BoundCollectionBuilder(collection, OUTPUT_COLLECTION_CLASSES)
 
     def create_hdca(self, name: str, structure: Any) -> Any:
         raise NotImplementedError("Creating collections needs the model")
 
     def get_hdca(self, object_id: Any) -> Any:
         raise NotImplementedError("Populating collections needs the model")
+
+    def add_dataset_collection(self, collection: OutputHistoryCollection | OutputCollection) -> None:
+        # As SessionlessJobContext adds a collection with its datasets.
+        self.export_store.add_dataset_collection(collection)
+        for dataset in collection.dataset_instances:
+            self.export_store.add_dataset(dataset)
 
     def get_library_folder(self, destination: dict[str, Any]) -> Any:
         raise NotImplementedError("Populating library folders needs the model")
@@ -636,6 +856,28 @@ def load_input_datasets(
             if input_id in attrs_by_id:
                 inputs.setdefault(input_name, OutputDataset(attrs_by_id[input_id], datatypes_registry))
     return inputs
+
+
+def load_output_collections(
+    collections_attrs: list[dict[str, Any]], output_collections: dict[str, dict[str, Any]]
+) -> dict[str, OutputHistoryCollection | OutputCollection]:
+    """Return the output collections named in the metadata parameters, by output name.
+
+    They are history collections, or for a job of a mapped over tool, the collections of its outputs.
+    Raise :class:`UnsupportedOutputError` for a collection that was not exported.
+    """
+    attrs_by_key = {(attrs.get("model_class"), attrs.get("id")): attrs for attrs in collections_attrs}
+    collections: dict[str, OutputHistoryCollection | OutputCollection] = {}
+    for name, output_collection in output_collections.items():
+        model_class = output_collection["model_class"]
+        attrs = attrs_by_key.get((model_class, output_collection["id"]))
+        if attrs is None:
+            raise UnsupportedOutputError(f"No exported attributes for output collection {name}")
+        if model_class == "HistoryDatasetCollectionAssociation":
+            collections[name] = OutputHistoryCollection(attrs, OutputCollection.from_attrs(attrs["collection"]))
+        else:
+            collections[name] = OutputCollection.from_attrs(attrs)
+    return collections
 
 
 def _has_metadata_file(value: Any) -> bool:

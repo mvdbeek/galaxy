@@ -79,6 +79,18 @@ SET_METADATA_WITH_WRONG_DISCOVERED_FILE = [
         "entry_point.set_metadata()"
     ),
 ]
+# Renames the elements of the collections populated without the model.
+SET_METADATA_WITH_WRONG_ELEMENT_IDENTIFIER = [
+    sys.executable,
+    "-c",
+    (
+        "import galaxy.job_execution.set_metadata as entry_point; "
+        "from galaxy.metadata.output_datasets import OutputCollectionElement; "
+        "serialize = OutputCollectionElement.serialize; "
+        "OutputCollectionElement.serialize = lambda self, *args: {**serialize(self, *args), 'element_identifier': 'x'}; "
+        "entry_point.set_metadata()"
+    ),
+]
 SET_METADATA_WITH_WRONG_FILE_SIZE = [
     sys.executable,
     "-c",
@@ -560,7 +572,18 @@ class TestMetadata(TestCase, tools_support.UsesTools):
     def test_metadata_does_not_import_model(self, metadata_strategy):
         self._setup_metadata_output(metadata_strategy, "bam", "1.bam")
 
+        self._assert_metadata_set_without_importing_model("out_file1")
+
+    @pytest.mark.skipif(sys.version_info < (3, 15), reason="The metadata process imports lazily from Python 3.15")
+    def test_discovered_list_metadata_does_not_import_model(self):
+        self._setup_discovered_list()
+
         self._assert_metadata_set_without_importing_model()
+        with open(
+            os.path.join(self.job_working_directory, "metadata", "outputs_populated", "collections_attrs.txt")
+        ) as f:
+            (collection_attrs,) = json.load(f)
+        assert len(collection_attrs["collection"]["elements"]) == 2
 
     @pytest.mark.skipif(sys.version_info < (3, 15), reason="The metadata process imports lazily from Python 3.15")
     def test_discovered_datasets_metadata_does_not_import_model(self):
@@ -572,9 +595,9 @@ class TestMetadata(TestCase, tools_support.UsesTools):
     def test_uploaded_output_metadata_does_not_import_model(self):
         self._setup_uploaded_output()
 
-        self._assert_metadata_set_without_importing_model()
+        self._assert_metadata_set_without_importing_model("out_file1")
 
-    def _assert_metadata_set_without_importing_model(self, output_name="out_file1"):
+    def _assert_metadata_set_without_importing_model(self, output_name=None):
         result = subprocess.run(
             [sys.executable, "-X", "importtime", "metadata/set.py"],
             cwd=self.job_working_directory,
@@ -588,7 +611,8 @@ class TestMetadata(TestCase, tools_support.UsesTools):
         }
         assert "sqlalchemy" not in imported
         assert "galaxy.model" not in imported
-        assert self._metadata_result(output_name) == [True, "Metadata has been set successfully"]
+        if output_name:
+            assert self._metadata_result(output_name) == [True, "Metadata has been set successfully"]
 
     @pytest.mark.parametrize(
         "filename,remote_metadata_directory",
@@ -638,24 +662,25 @@ class TestMetadata(TestCase, tools_support.UsesTools):
         assert not session.scalars(select(model.MetadataFile).filter_by(history_dataset=output_dataset)).all()
 
     def test_list_discovery_extended(self):
-        self.app.config.metadata_strategy = "extended"
-        source_file_name = os.path.join(galaxy_directory(), "test/functional/tools/collection_split_on_column.xml")
-        self._init_tool_for_path(source_file_name)
-        collection = model.DatasetCollection(populated=False)
-        collection.collection_type = "list"
-        output_dataset_collection = self._create_output_dataset_collection(
-            collection=collection,
-        )
-        assert output_dataset_collection.collection
-        command = self.metadata_command({}, {"split_output": output_dataset_collection})
-        self._write_work_dir_file("1.tabular", "1\n2\n3")
-        self._write_work_dir_file("2.tabular", "4\n5\n6")
-        self._write_job_files()
-        # Discovering the collection's elements needs the model, and nothing is exported before it takes over.
-        assert self._run_in_job_directory(SET_METADATA_WITHOUT_MODEL) == 1
-        assert not os.path.exists(os.path.join(self.job_working_directory, "metadata", "outputs_populated"))
-        self.exec_metadata_command(command)
-        # Emulate job stuff here...
+        self._setup_discovered_list()
+
+        assert self._compare_metadata_paths() == []
+        with open(
+            os.path.join(self.job_working_directory, "metadata", "outputs_populated", "collections_attrs.txt")
+        ) as f:
+            (collection_attrs,) = json.load(f)
+        collection = collection_attrs["collection"]
+        assert collection["populated_state"] == "ok"
+        assert [element["element_identifier"] for element in collection["elements"]] == ["1", "2"]
+
+    def test_metadata_paths_comparison_reports_collection_element_differences(self):
+        self._setup_discovered_list()
+
+        differences = self._compare_metadata_paths(SET_METADATA_WITH_WRONG_ELEMENT_IDENTIFIER)
+        assert {difference["name"] for difference in differences} == {
+            "outputs_populated/collections_attrs.txt[0]/collection/elements[0]/element_identifier",
+            "outputs_populated/collections_attrs.txt[0]/collection/elements[1]/element_identifier",
+        }
 
     @pytest.mark.parametrize("strategy", ["directory", "extended"])
     def test_collection_input_sources(self, strategy):
@@ -1062,6 +1087,23 @@ class TestMetadata(TestCase, tools_support.UsesTools):
         self.metadata_command({"out_file1": output_dataset})
         self._write_job_files()
 
+    def _setup_discovered_list(self):
+        """Set up a job whose output list discovers its elements in the files the job wrote."""
+        self.app.config.metadata_strategy = "extended"
+        source_file_name = os.path.join(galaxy_directory(), "test/functional/tools/collection_split_on_column.xml")
+        self._init_tool_for_path(source_file_name)
+        collection = model.DatasetCollection(populated=False)
+        collection.collection_type = "list"
+        output_dataset_collection = self._create_output_dataset_collection(
+            collection=collection,
+        )
+        assert output_dataset_collection.collection
+        self.metadata_command({}, {"split_output": output_dataset_collection})
+        # The tool writes them to the directory its output discovers them in.
+        self._write_work_dir_file("outputs/1.tabular", "1\n2\n3")
+        self._write_work_dir_file("outputs/2.tabular", "4\n5\n6")
+        self._write_job_files()
+
     def _setup_discovered_outputs(self):
         """Set up a job whose output discovers the files it wrote, the first of which becomes the output."""
         self.app.config.metadata_strategy = "extended"
@@ -1133,8 +1175,7 @@ class TestMetadata(TestCase, tools_support.UsesTools):
         return output_dataset
 
     def _write_work_dir_file(self, filename, contents):
-        with open(os.path.join(self.tool_working_directory, filename), "w") as f:
-            f.write(contents)
+        self._write_file(os.path.join(self.tool_working_directory, filename), contents)
 
     def _write_output_dataset_contents(self, output_dataset, contents):
         with open(output_dataset.dataset.get_file_name(), "w") as f:

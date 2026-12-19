@@ -64,8 +64,11 @@ from galaxy.job_execution.output_files import (
 from galaxy.metadata import job_metadata_directory
 from galaxy.metadata.output_datasets import (
     load_input_datasets,
+    load_output_collections,
     load_output_datasets,
+    OutputCollection,
     OutputDataset,
+    OutputHistoryCollection,
     OutputJob,
     OutputsExportStore,
     OutputsJobContext,
@@ -891,6 +894,7 @@ class JobOutputs:
 
     context: JobOutputsContext
     outputs: dict[str, OutputDataset]
+    output_collections: dict[str, OutputHistoryCollection | OutputCollection] = field(default_factory=dict)
     job: OutputJob | None = None
     export_store: OutputsExportStore | None = None
     job_context: OutputsJobContext | None = None
@@ -905,7 +909,9 @@ class JobOutputs:
         discovery_failed = False
         if self.job:
             assert self.job_context
-            discovery_failed = context.discover_outputs(self.job_context, self.outputs, {}, self.job)
+            discovery_failed = context.discover_outputs(
+                self.job_context, self.outputs, self.output_collections, self.job
+            )
             context.finish_job(self.job)
             context.record_unnamed_outputs(
                 context.tool_provided_metadata.get_unnamed_outputs(), self.job_context.job_working_directory
@@ -982,15 +988,20 @@ def load_job_outputs(tool_job_working_directory: Path) -> JobOutputs:
     jobs_attrs = exported.read(ATTRS_FILENAME_JOBS)
     if len(jobs_attrs) != 1:
         raise UnsupportedOutputError(f"Expected the attributes of one job, found {len(jobs_attrs)}")
-    job = OutputJob(jobs_attrs[0], datasets_attrs, exported.read(ATTRS_FILENAME_COLLECTIONS))
+    collections_attrs = exported.read(ATTRS_FILENAME_COLLECTIONS)
+    job = OutputJob(jobs_attrs[0], datasets_attrs, collections_attrs)
+    output_collections = load_output_collections(collections_attrs, metadata_params["output_collections"])
     context.export_store = export_store = OutputsExportStore(str(metadata_directory / "outputs_populated"), job)
     context.check_job_output(is_celery_task=False)
     assert object_store
+    input_datasets = load_input_datasets(datasets_attrs, job, datatypes_registry)
+    _ensure_supported_sources(metadata_params, job, input_datasets)
     job_context = OutputsJobContext(
         metadata_params,
         tool_provided_metadata,
         output_datasets,
-        load_input_datasets(datasets_attrs, job, datatypes_registry),
+        output_collections,
+        input_datasets,
         job,
         export_store,
         object_store,
@@ -998,7 +1009,7 @@ def load_job_outputs(tool_job_working_directory: Path) -> JobOutputs:
         str(tool_job_working_directory / "working"),
         context.final_job_state,
     )
-    return JobOutputs(context, output_datasets, job, export_store, job_context)
+    return JobOutputs(context, output_datasets, output_collections, job, export_store, job_context)
 
 
 def _ensure_supported_discovery(
@@ -1034,8 +1045,35 @@ def _ensure_supported_discovery(
     for collection_name in metadata_params["output_collections"]:
         collection_def = tool_dict["output_collections"].get(collection_name)
         if collection_def and collection_def["structure"].get("discover_datasets"):
-            raise UnsupportedOutputError(f"Output collection {collection_name} discovers its elements")
+            may_create_datasets = True
+    for name in (*metadata_params["outputs"], *metadata_params["output_collections"]):
+        for dataset in tool_provided_metadata.get_new_datasets(name):
+            if dataset.get("tags"):
+                raise UnsupportedOutputError("The job provided tags for a dataset")
+            if dataset.get("link_data_only"):
+                raise UnsupportedOutputError("The job provided a dataset to link to")
     return may_create_datasets
+
+
+def _ensure_supported_sources(
+    metadata_params: dict[str, Any], job: OutputJob, inputs: dict[str, OutputDataset]
+) -> None:
+    """Raise :class:`UnsupportedOutputError` if the elements an output collection discovers take their
+    format or metadata from an input that the metadata process has no stand-in for.
+
+    Without the model, the inputs are history datasets without metadata files.
+    """
+    tool_dict = metadata_params["tool"]
+    for collection_name in metadata_params["output_collections"]:
+        output_def = tool_dict["output_collections"].get(collection_name)
+        if not output_def or not output_def["structure"].get("discover_datasets"):
+            continue
+        metadata_source = output_def.get("metadata_source")
+        if metadata_source and (metadata_source not in inputs or inputs[metadata_source].has_metadata_files):
+            raise UnsupportedOutputError(f"Output {output_def['name']} copies the metadata of input {metadata_source}")
+        format_source = output_def.get("format_source")
+        if format_source and format_source.split("[")[0] in job.input_dataset_collection_mapping:
+            raise UnsupportedOutputError(f"Output {output_def['name']} takes its format from a collection")
 
 
 def _ensure_supported_unnamed_outputs(
