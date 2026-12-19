@@ -269,6 +269,44 @@ def serialize_library_dataset(
     return attrs
 
 
+def serialize_library_folder_dataset(
+    library_dataset: Any, id_encoder: IdEncoder, serialization_options: SerializationOptions
+) -> dict[str, Any]:
+    """Serialize the library dataset of a folder, which links its library dataset dataset association."""
+    attrs = {
+        "model_class": "LibraryDataset",
+        "name": library_dataset.name,
+        "info": library_dataset.info,
+        "order_id": library_dataset.order_id,
+        "ldda": serialize_link(
+            library_dataset.library_dataset_dataset_association,
+            "LibraryDatasetDatasetAssociation",
+            id_encoder,
+            serialization_options,
+        ),
+    }
+    return _with_identifier(attrs, library_dataset, id_encoder, serialization_options)
+
+
+def serialize_library_folder(
+    library_folder: Any, id_encoder: IdEncoder, serialization_options: SerializationOptions
+) -> dict[str, Any]:
+    """Serialize a library folder, with its folders and library datasets."""
+    attrs = {
+        "model_class": "LibraryFolder",
+        "id": library_folder.id,  # FIXME: serialize only in sessionless export mode
+        "name": library_folder.name,
+        "description": library_folder.description,
+        "genome_build": library_folder.genome_build,
+        "item_count": library_folder.item_count,
+        "order_id": library_folder.order_id,
+        "deleted": library_folder.deleted,
+        "folders": [folder.serialize(id_encoder, serialization_options) for folder in library_folder.folders],
+        "datasets": [dataset.serialize(id_encoder, serialization_options) for dataset in library_folder.datasets],
+    }
+    return _with_identifier(attrs, library_folder, id_encoder, serialization_options)
+
+
 def serialize_link(
     obj: Any, model_class: str, id_encoder: IdEncoder, serialization_options: SerializationOptions
 ) -> dict[str, Any]:

@@ -287,6 +287,8 @@ from galaxy.util.model_store_serialization import (
     serialize_history_dataset,
     serialize_history_dataset_collection,
     serialize_library_dataset,
+    serialize_library_folder,
+    serialize_library_folder_dataset,
     serialize_metadata,
     serialize_metadata_file,
 )
@@ -6988,27 +6990,7 @@ class LibraryFolder(Base, Dictifiable, HasName, Serializable):
         ]
 
     def _serialize(self, id_encoder, serialization_options):
-        rval = dict_for(
-            self,
-            id=self.id,  # FIXME: serialize only in sessionless export mode
-            name=self.name,
-            description=self.description,
-            genome_build=self.genome_build,
-            item_count=self.item_count,
-            order_id=self.order_id,
-            # update_time=self.update_time,
-            deleted=self.deleted,
-        )
-        folders = []
-        for folder in self.folders:
-            folders.append(folder.serialize(id_encoder, serialization_options))
-        rval["folders"] = folders
-        datasets = []
-        for dataset in self.datasets:
-            datasets.append(dataset.serialize(id_encoder, serialization_options))
-        rval["datasets"] = datasets
-        serialization_options.attach_identifier(id_encoder, self, rval)
-        return rval
+        return serialize_library_folder(self, id_encoder, serialization_options)
 
     def to_dict(self, view="collection", value_mapper=None):
         rval = super().to_dict(view=view, value_mapper=value_mapper)
@@ -7106,15 +7088,7 @@ class LibraryDataset(Base, Serializable):
         self.library_dataset_dataset_association.display_name()
 
     def _serialize(self, id_encoder, serialization_options):
-        rval = dict_for(
-            self,
-            name=self.name,
-            info=self.info,
-            order_id=self.order_id,
-            ldda=self.library_dataset_dataset_association.serialize(id_encoder, serialization_options, for_link=True),
-        )
-        serialization_options.attach_identifier(id_encoder, self, rval)
-        return rval
+        return serialize_library_folder_dataset(self, id_encoder, serialization_options)
 
     def to_dict(self, view="collection"):
         # Since this class is a proxy to rather complex attributes we want to
