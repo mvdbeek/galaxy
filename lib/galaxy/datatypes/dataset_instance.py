@@ -118,6 +118,12 @@ class UsesDatasetAndDatatype:
             # extension is None
             return "data"
 
+    def init_meta(self, copy_from: Any = None) -> None:
+        self.datatype.init_meta(cast("DatasetProtocol", self), copy_from=copy_from)
+
+    def set_meta(self, **kwd: Any) -> None:
+        self.datatype.set_meta(cast("DatasetProtocol", self), **kwd)
+
     def set_peek(self, line_count: int | None = None, **kwd: Any) -> None:
         dataset = cast("DatasetProtocol", self)
         try:

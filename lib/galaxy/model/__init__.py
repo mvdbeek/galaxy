@@ -6070,12 +6070,9 @@ class DatasetInstance(RepresentById, UsesCreateAndUpdateTime, UsesDatasetAndData
     def hashes(self):
         return self.dataset.hashes
 
-    def init_meta(self, copy_from=None):
-        return self.datatype.init_meta(self, copy_from=copy_from)
-
     def set_meta(self, **kwd):
         self.clear_associated_files(metadata_safe=True)
-        return self.datatype.set_meta(self, **kwd)
+        super().set_meta(**kwd)
 
     def missing_meta(self, **kwd):
         return self.datatype.missing_meta(self, **kwd)
