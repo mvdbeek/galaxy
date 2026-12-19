@@ -28,7 +28,6 @@ from typing import (
 
 from galaxy.datatypes.dataset_instance import UsesDatasetAndDatatype
 from galaxy.datatypes.metadata import (
-    MetadataCollection,
     UnmappedMetadataFile,
 )
 from galaxy.job_execution.dataset_discovery import UnusedPermissionProvider
@@ -253,7 +252,6 @@ class OutputDataset(UsesDatasetAndDatatype):
             if uuid_attribute in dataset_attrs:
                 self.dataset.uuid = dataset_attrs[uuid_attribute]
         self._state: str | None = None
-        self.metadata = MetadataCollection(self)
 
     @property
     def datatypes_registry(self) -> "Registry":

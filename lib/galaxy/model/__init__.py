@@ -5857,18 +5857,8 @@ class DatasetInstance(RepresentById, UsesCreateAndUpdateTime, UsesDatasetAndData
     def datatypes_registry(self) -> "Registry":
         return _get_datatypes_registry()
 
-    @property
-    def metadata(self) -> "galaxy.model.metadata.MetadataCollection":
-        # using weakref to store parent (to prevent circ ref),
-        #   does a Session.clear() cause parent to be invalidated, while still copying over this non-database attribute?
-        if not hasattr(self, "_metadata_collection") or self._metadata_collection.parent != self:
-            self._metadata_collection = MappedMetadataCollection(self)
-        return self._metadata_collection
-
-    @metadata.setter
-    def metadata(self, bunch) -> None:
-        # Needs to accept a MetadataCollection, a bunch, or a dict
-        self._metadata = self.metadata.make_dict_copy(bunch)
+    def _new_metadata_collection(self) -> "MappedMetadataCollection":
+        return MappedMetadataCollection(self)
 
     def get_metadata(self) -> "galaxy.model.metadata.MetadataCollection":
         # Alias for backwards compatibility with .get_metadata() calls in jbrowse/jbrowse2
@@ -5961,7 +5951,7 @@ class DatasetInstance(RepresentById, UsesCreateAndUpdateTime, UsesDatasetAndData
 
     def change_datatype(self, new_ext):
         self.clear_associated_files()
-        _get_datatypes_registry().change_datatype(self, new_ext)
+        super().change_datatype(new_ext)
 
     def get_total_size(self):
         return self.dataset.get_total_size()

@@ -10,6 +10,7 @@ from typing import (
     TYPE_CHECKING,
 )
 
+from galaxy.datatypes.metadata import MetadataCollection
 from galaxy.util import nice_size as format_size
 
 if TYPE_CHECKING:
@@ -31,8 +32,24 @@ class UsesDatasetAndDatatype:
 
     dataset: "DatasetFiles | None"
     extension: str
-    # The metadata collection of the instance.
-    metadata: Any
+    _metadata: Any
+    _metadata_collection: MetadataCollection
+
+    def _new_metadata_collection(self) -> MetadataCollection:
+        return MetadataCollection(self)
+
+    @property
+    def metadata(self) -> MetadataCollection:
+        # using weakref to store parent (to prevent circ ref),
+        #   does a Session.clear() cause parent to be invalidated, while still copying over this non-database attribute?
+        if not hasattr(self, "_metadata_collection") or self._metadata_collection.parent != self:
+            self._metadata_collection = self._new_metadata_collection()
+        return self._metadata_collection
+
+    @metadata.setter
+    def metadata(self, bunch: Any) -> None:
+        # Needs to accept a MetadataCollection, a bunch, or a dict
+        self._metadata = self.metadata.make_dict_copy(bunch)
 
     @property
     def datatypes_registry(self) -> "Registry":
@@ -123,6 +140,9 @@ class UsesDatasetAndDatatype:
 
     def set_meta(self, **kwd: Any) -> None:
         self.datatype.set_meta(cast("DatasetProtocol", self), **kwd)
+
+    def change_datatype(self, new_ext: str) -> None:
+        self.datatypes_registry.change_datatype(self, new_ext)
 
     def set_peek(self, line_count: int | None = None, **kwd: Any) -> None:
         dataset = cast("DatasetProtocol", self)
