@@ -1117,8 +1117,10 @@ def _ensure_supported_unnamed_outputs(
                 raise UnsupportedOutputError("The job provided datasets for a collection that is not among its outputs")
             # The datasets of the elements are new.
             creates_datasets = True
+        elif destination_type == "library_folder":
+            creates_datasets = True
         elif destination_type != "hdas":
-            raise UnsupportedOutputError("The job provided datasets for a library")
+            raise UnsupportedOutputError(f"The job provided datasets for a destination of type {destination_type}")
         elements = unnamed_output.get("elements", [])
         if destination_type == "hdas" and any("elements" in element for element in elements):
             raise UnsupportedOutputError("The job provided nested datasets")

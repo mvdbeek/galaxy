@@ -31,7 +31,10 @@ from galaxy.datatypes.dataset_instance import UsesDatasetAndDatatype
 from galaxy.datatypes.metadata import (
     UnmappedMetadataFile,
 )
-from galaxy.job_execution.dataset_discovery import UnusedPermissionProvider
+from galaxy.job_execution.dataset_discovery import (
+    ExportedLibraryFolders,
+    UnusedPermissionProvider,
+)
 from galaxy.job_execution.output_collect import (
     BaseJobContext,
     MetadataProcessJobContext,
@@ -75,6 +78,9 @@ from galaxy.util.model_store_serialization import (
     serialize_dataset_source_hash,
     serialize_history_dataset,
     serialize_history_dataset_collection,
+    serialize_library_dataset,
+    serialize_library_folder,
+    serialize_library_folder_dataset,
     serialize_metadata,
 )
 
@@ -341,6 +347,66 @@ class OutputDataset(UsesDatasetAndDatatype):
         """
         metadata = serialize_metadata(self.metadata, UnmappedMetadataFile, id_encoder, serialization_options)
         return {**self._attrs, **serialize_history_dataset(self, metadata, id_encoder, serialization_options)}
+
+
+class OutputLibraryDatasetInstance(OutputDataset):
+    """A dataset the job creates in a library folder, in place of a ``LibraryDatasetDatasetAssociation``."""
+
+    def serialize(self, id_encoder: IdEncoder, serialization_options: SerializationOptions) -> dict[str, Any]:
+        metadata = serialize_metadata(self.metadata, UnmappedMetadataFile, id_encoder, serialization_options)
+        return {**self._attrs, **serialize_library_dataset(self, metadata, id_encoder, serialization_options)}
+
+
+class OutputLibraryDataset:
+    """The library dataset of a dataset the job creates in a folder, in place of :class:`galaxy.model.LibraryDataset`."""
+
+    # A new library dataset has no id.
+    id = None
+
+    def __init__(self, library_dataset_dataset_association: OutputLibraryDatasetInstance) -> None:
+        self.library_dataset_dataset_association = library_dataset_dataset_association
+        self.order_id: int | None = None
+
+    @property
+    def name(self) -> str | None:
+        return self.library_dataset_dataset_association.name
+
+    @property
+    def info(self) -> str | None:
+        return self.library_dataset_dataset_association.info
+
+    def serialize(self, id_encoder: IdEncoder, serialization_options: SerializationOptions) -> dict[str, Any]:
+        return serialize_library_folder_dataset(self, id_encoder, serialization_options)
+
+
+class OutputLibraryFolder:
+    """A library folder the job populates, in place of :class:`galaxy.model.LibraryFolder`.
+
+    Galaxy imports what the job creates in a folder with an id into that folder, and creates the folders without one.
+    """
+
+    # The model sets it when it flushes a folder.
+    deleted = None
+
+    def __init__(
+        self,
+        name: str | None = None,
+        description: str | None = None,
+        item_count: int = 0,
+        order_id: int | None = None,
+        genome_build: str | None = None,
+    ) -> None:
+        self.id: int | None = None
+        self.name = name or "Unnamed folder"
+        self.description = description
+        self.item_count = item_count
+        self.order_id = order_id
+        self.genome_build = genome_build
+        self.folders: list[OutputLibraryFolder] = []
+        self.datasets: list[OutputLibraryDataset] = []
+
+    def serialize(self, id_encoder: IdEncoder, serialization_options: SerializationOptions) -> dict[str, Any]:
+        return serialize_library_folder(self, id_encoder, serialization_options)
 
 
 class OutputCollectionElement:
@@ -642,6 +708,7 @@ class OutputsExportStore:
         self.job = job
         self.included_datasets: dict[int, OutputDataset] = {}
         self.included_collections: dict[int, OutputHistoryCollection | OutputCollection] = {}
+        self.included_library_folders: list[OutputLibraryFolder] = []
         self.job_output_dataset_associations: dict[Any, dict[str, OutputDataset]] = {}
 
     def add_dataset(self, dataset: OutputDataset) -> None:
@@ -649,6 +716,16 @@ class OutputsExportStore:
 
     def add_dataset_collection(self, collection: OutputHistoryCollection | OutputCollection) -> None:
         self.included_collections[id(collection)] = collection
+
+    def export_library_folder(self, library_folder: OutputLibraryFolder) -> None:
+        self.included_library_folders.append(library_folder)
+        self._add_library_folder_datasets(library_folder)
+
+    def _add_library_folder_datasets(self, library_folder: OutputLibraryFolder) -> None:
+        for library_dataset in library_folder.datasets:
+            self.add_dataset(library_dataset.library_dataset_dataset_association)
+        for folder in library_folder.folders:
+            self._add_library_folder_datasets(folder)
 
     def add_job_output_dataset_associations(self, job_id: Any, name: str, dataset_instance: OutputDataset) -> None:
         self.job_output_dataset_associations.setdefault(job_id, {})[name] = dataset_instance
@@ -688,7 +765,10 @@ class OutputsExportStore:
             ATTRS_FILENAME_DATASETS: datasets_attrs,
             ATTRS_FILENAME_DATASETS_PROVENANCE: [],
             ATTRS_FILENAME_LIBRARIES: [],
-            ATTRS_FILENAME_LIBRARY_FOLDERS: [],
+            ATTRS_FILENAME_LIBRARY_FOLDERS: [
+                library_folder.serialize(id_encoder, serialization_options)
+                for library_folder in self.included_library_folders
+            ],
             ATTRS_FILENAME_COLLECTIONS: collections_attrs,
             ATTRS_FILENAME_CONVERSIONS: [],
             ATTRS_FILENAME_JOBS: jobs_attrs,
@@ -700,16 +780,17 @@ class OutputsExportStore:
         self.directory.write_export_attrs()
 
 
-class OutputsJobContext(MetadataProcessJobContext, BaseJobContext):
+class OutputsJobContext(MetadataProcessJobContext, ExportedLibraryFolders, BaseJobContext):
     """The job context the metadata process discovers outputs with, without the model.
 
-    It fills in the outputs Galaxy created before the job for the datasets the job lists in
-    its galaxy.json, as a data fetch job does, and creates history datasets for the files the
-    job wrote for its outputs to discover. :func:`galaxy.metadata.set_metadata.load_job_outputs`
-    leaves jobs that need more to the model.
+    It fills in the outputs and output collections Galaxy created before the job, and the library
+    folders, with the datasets the job lists in its galaxy.json, as a data fetch job does, and creates
+    history datasets for the files the job wrote for its outputs to discover.
+    :func:`galaxy.metadata.set_metadata.load_job_outputs` leaves jobs that need more to the model.
     """
 
     export_store: "OutputsExportStore"
+    library_folder_class = OutputLibraryFolder
 
     def __init__(
         self,
@@ -765,8 +846,13 @@ class OutputsJobContext(MetadataProcessJobContext, BaseJobContext):
     ) -> Any:
         return OutputDataset.new(self.datatypes_registry, extension, designation, visible, dbkey)
 
-    def new_library_dataset(self, library_folder: Any, name: Any, extension: str, dbkey: Any) -> Any:
-        raise NotImplementedError("Creating datasets needs the model")
+    def new_library_dataset(
+        self, library_folder: OutputLibraryFolder, name: Any, extension: str, dbkey: Any
+    ) -> OutputLibraryDatasetInstance:
+        ldda = OutputLibraryDatasetInstance.new(self.datatypes_registry, extension, None, True, dbkey)
+        ldda.name = name
+        self.add_library_dataset_to_folder(library_folder, OutputLibraryDataset(ldda))
+        return ldda
 
     def new_collection_builder(self, collection: OutputCollection) -> BoundCollectionBuilder:
         return BoundCollectionBuilder(collection, OUTPUT_COLLECTION_CLASSES)
@@ -786,15 +872,6 @@ class OutputsJobContext(MetadataProcessJobContext, BaseJobContext):
         self.export_store.add_dataset_collection(collection)
         for dataset in collection.dataset_instances:
             self.export_store.add_dataset(dataset)
-
-    def get_library_folder(self, destination: dict[str, Any]) -> Any:
-        raise NotImplementedError("Populating library folders needs the model")
-
-    def create_library_folder(self, parent_folder: Any, name: str, description: str) -> Any:
-        raise NotImplementedError("Creating library folders needs the model")
-
-    def add_library_dataset_to_folder(self, library_folder: Any, ld: Any) -> None:
-        raise NotImplementedError("Populating library folders needs the model")
 
     @property
     def tag_handler(self) -> Any:

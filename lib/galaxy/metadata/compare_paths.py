@@ -187,7 +187,8 @@ def _with_numbered_new_ids(results: Results) -> Results:
 
     def collect(value: Any, new_object: bool) -> None:
         if isinstance(value, dict):
-            new_object = new_object or "id" not in value
+            # Library folders are serialized with their id, which is None for new ones.
+            new_object = new_object or value.get("id") is None
             for key in sorted(value):
                 item = value[key]
                 if new_object and key in NEW_ID_KEYS and isinstance(item, str):

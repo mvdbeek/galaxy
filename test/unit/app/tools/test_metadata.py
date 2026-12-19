@@ -668,6 +668,31 @@ class TestMetadata(TestCase, tools_support.UsesTools):
         assert collection["populated_state"] == "ok"
         assert [element["element_identifier"] for element in collection["elements"]] == ["forward", "reverse"]
 
+    def test_metadata_without_model_populates_fetched_library_folder(self):
+        self._setup_fetched_library_folder()
+
+        assert self._compare_metadata_paths() == []
+        populated = os.path.join(self.job_working_directory, "metadata", "outputs_populated")
+        with open(os.path.join(populated, "library_folders_attrs.txt")) as f:
+            (folder_attrs,) = json.load(f)
+        assert folder_attrs["id"] == 1
+        assert [dataset["name"] for dataset in folder_attrs["datasets"]] == ["1.tabular"]
+        (nested_folder_attrs,) = folder_attrs["folders"]
+        assert nested_folder_attrs["name"] == "nested"
+        assert [dataset["name"] for dataset in nested_folder_attrs["datasets"]] == ["2.tabular"]
+        with open(os.path.join(populated, "datasets_attrs.txt")) as f:
+            datasets_attrs = json.load(f)
+        assert [(attrs["model_class"], attrs["metadata"]["columns"]) for attrs in datasets_attrs] == [
+            ("LibraryDatasetDatasetAssociation", 3),
+            ("LibraryDatasetDatasetAssociation", 3),
+        ]
+
+    @pytest.mark.skipif(sys.version_info < (3, 15), reason="The metadata process imports lazily from Python 3.15")
+    def test_fetched_library_folder_metadata_does_not_import_model(self):
+        self._setup_fetched_library_folder()
+
+        self._assert_metadata_set_without_importing_model()
+
     @pytest.mark.skipif(sys.version_info < (3, 15), reason="The metadata process imports lazily from Python 3.15")
     def test_fetched_collection_metadata_does_not_import_model(self):
         self._setup_fetched_collection()
@@ -1308,6 +1333,25 @@ class TestMetadata(TestCase, tools_support.UsesTools):
             json.dumps(
                 {"__unnamed_outputs": [{"destination": destination, "collection_type": "paired", "elements": elements}]}
             )
+        )
+        self._write_job_files()
+
+    def _setup_fetched_library_folder(self):
+        """Set up a job that lists the files it fetched for a library folder, and a folder in it, in its galaxy.json."""
+        self.app.config.metadata_strategy = "extended"
+        source_file_name = os.path.join(galaxy_directory(), "test/functional/tools/for_workflows/cat.xml")
+        self._init_tool_for_path(source_file_name)
+        self.tool.uses_tool_provided_metadata = True
+        self.tool.allows_unnamed_outputs = True
+        self.metadata_command({})
+        elements = []
+        for filename in ("1.tabular", "2.tabular"):
+            shutil.copy(os.path.join(galaxy_directory(), "test-data", filename), self.tool_working_directory)
+            elements.append({"name": filename, "ext": "tabular", "dbkey": "hg19", "filename": filename})
+        nested_folder = {"name": "nested", "description": "a nested folder", "elements": [elements[1]]}
+        destination = {"type": "library_folder", "library_folder_id": 1}
+        self._write_galaxy_json(
+            json.dumps({"__unnamed_outputs": [{"destination": destination, "elements": [elements[0], nested_folder]}]})
         )
         self._write_job_files()
 

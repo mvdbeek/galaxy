@@ -567,8 +567,12 @@ class ModelPersistenceContext(metaclass=abc.ABCMeta):
         """Return a new history dataset instance with a new dataset."""
 
     @abc.abstractmethod
-    def new_library_dataset(self, library_folder: "LibraryFolder", name, extension: str, dbkey) -> "DatasetInstance":
-        """Return a new library dataset instance with a new dataset, added to ``library_folder``."""
+    def new_library_dataset(self, library_folder: Any, name, extension: str, dbkey) -> Any:
+        """Return a new library dataset instance with a new dataset, added to ``library_folder``.
+
+        They are model objects, or with :class:`galaxy.metadata.output_datasets.OutputsJobContext` objects
+        of the metadata process that stand in for them.
+        """
 
     @abc.abstractmethod
     def new_dataset_source(self, source_dict: dict[str, Any]) -> Any:
