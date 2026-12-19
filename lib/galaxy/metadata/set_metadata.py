@@ -346,6 +346,10 @@ def load_output_metadata(
     return file_dict
 
 
+class ToolStreamsNotFoundError(Exception):
+    """The job directory has no standard output and error of the tool, so metadata cannot be collected."""
+
+
 def read_tool_streams(tool_job_working_directory: Path, is_celery_task: bool) -> tuple[str, str]:
     """Return the standard output and error of the tool the job ran."""
     working_directory = os.fspath(tool_job_working_directory)
@@ -389,7 +393,7 @@ def read_tool_streams(tool_job_working_directory: Path, is_celery_task: bool) ->
                 error_desc = "Failed to find tool_stdout or tool_stderr for this job, cannot collect metadata"
                 error_extra = f"Working dir contents [{wdc}], output directory contents [{odc}]"
                 log.warning(f"{error_desc}. {error_extra}")
-                raise Exception(error_desc)
+                raise ToolStreamsNotFoundError(error_desc)
             else:
                 tool_stdout = tool_stderr = ""
     return tool_stdout, tool_stderr
@@ -875,6 +879,9 @@ def set_metadata_without_model() -> bool:
     except UnsupportedOutputError as e:
         log.debug("Setting metadata with the model: %s", e)
         return False
+    except ToolStreamsNotFoundError:
+        # set_metadata_portable fails the same way.
+        raise
     except Exception:
         log.info("Loading the outputs without the model failed, setting metadata with the model", exc_info=True)
         return False

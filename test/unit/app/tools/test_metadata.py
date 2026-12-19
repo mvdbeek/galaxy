@@ -751,20 +751,35 @@ class TestMetadata(TestCase, tools_support.UsesTools):
 
         self._assert_metadata_set_without_importing_model("out_file1")
 
-    def _assert_metadata_set_without_importing_model(self, output_name=None):
-        result = subprocess.run(
+    @pytest.mark.skipif(sys.version_info < (3, 15), reason="The metadata process imports lazily from Python 3.15")
+    def test_metadata_without_tool_streams_fails_without_importing_model(self):
+        self._setup_metadata_output("extended", "tabular", "1.tabular")
+        os.remove(os.path.join(self.job_working_directory, "tool_stdout"))
+
+        result = self._run_metadata_with_import_times()
+        assert result.returncode != 0
+        assert "ToolStreamsNotFoundError: Failed to find tool_stdout or tool_stderr" in result.stderr
+        assert not self._imports_model(result)
+
+    def _run_metadata_with_import_times(self):
+        return subprocess.run(
             [sys.executable, "-X", "importtime", "metadata/set.py"],
             cwd=self.job_working_directory,
             env={**os.environ, "PYTHONPATH": os.path.abspath("lib")},
             capture_output=True,
             text=True,
         )
-        assert result.returncode == 0, result.stderr
+
+    def _imports_model(self, result):
         imported = {
             line.rsplit("|", 1)[-1].strip() for line in result.stderr.splitlines() if line.startswith("import time:")
         }
-        assert "sqlalchemy" not in imported
-        assert "galaxy.model" not in imported
+        return "sqlalchemy" in imported or "galaxy.model" in imported
+
+    def _assert_metadata_set_without_importing_model(self, output_name=None):
+        result = self._run_metadata_with_import_times()
+        assert result.returncode == 0, result.stderr
+        assert not self._imports_model(result)
         if output_name:
             assert self._metadata_result(output_name) == [True, "Metadata has been set successfully"]
 
