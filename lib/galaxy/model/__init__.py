@@ -279,10 +279,13 @@ from galaxy.util.model_store_directory import ATTRS_FILENAME_HISTORY
 from galaxy.util.model_store_serialization import (
     SerializationOptions as SerializationOptions,
     serialize_dataset,
+    serialize_dataset_collection,
+    serialize_dataset_collection_element,
     serialize_dataset_hash,
     serialize_dataset_source,
     serialize_dataset_source_hash,
     serialize_history_dataset,
+    serialize_history_dataset_collection,
     serialize_library_dataset,
     serialize_metadata,
     serialize_metadata_file,
@@ -8239,16 +8242,7 @@ class DatasetCollection(Base, Dictifiable, UsesAnnotations, Serializable):
         return ":" in self.collection_type
 
     def _serialize(self, id_encoder, serialization_options):
-        rval = dict_for(
-            self,
-            type=self.collection_type,
-            populated_state=self.populated_state,
-            populated_state_message=self.populated_state_message,
-            column_definitions=self.column_definitions,
-            elements=[e.serialize(id_encoder, serialization_options) for e in self.elements],
-        )
-        serialization_options.attach_identifier(id_encoder, self, rval)
-        return rval
+        return serialize_dataset_collection(self, id_encoder, serialization_options)
 
 
 class DatasetCollectionInstance(HasName, UsesCreateAndUpdateTime):
@@ -8530,47 +8524,7 @@ class HistoryDatasetCollectionAssociation(
         return rval[0] if rval else None
 
     def _serialize(self, id_encoder, serialization_options):
-        rval = dict_for(
-            self,
-            display_name=self.display_name(),
-            state=self.state,
-            hid=self.hid,
-            collection=self.collection.serialize(id_encoder, serialization_options),
-            implicit_output_name=self.implicit_output_name,
-            tags=self.make_tag_string_list(),
-        )
-        if self.history:
-            rval["history_encoded_id"] = serialization_options.get_identifier(id_encoder, self.history)
-
-        implicit_input_collections = []
-        for implicit_input_collection in self.implicit_input_collections:
-            input_hdca = implicit_input_collection.input_dataset_collection
-            implicit_input_collections.append(
-                {
-                    "name": implicit_input_collection.name,
-                    "input_dataset_collection": serialization_options.get_identifier(id_encoder, input_hdca),
-                }
-            )
-        if implicit_input_collections:
-            rval["implicit_input_collections"] = implicit_input_collections
-        if self.implicit_collection_jobs:
-            rval["implicit_collection_jobs"] = serialization_options.get_identifier(
-                id_encoder, self.implicit_collection_jobs
-            )
-
-        # Handle copied_from_history_dataset_association information...
-        copied_from_history_dataset_collection_association_chain = []
-        src_hdca = self
-        while src_hdca.copied_from_history_dataset_collection_association:
-            src_hdca = src_hdca.copied_from_history_dataset_collection_association
-            copied_from_history_dataset_collection_association_chain.append(
-                serialization_options.get_identifier(id_encoder, src_hdca)
-            )
-        rval["copied_from_history_dataset_collection_association_id_chain"] = (
-            copied_from_history_dataset_collection_association_chain
-        )
-        serialization_options.attach_identifier(id_encoder, self, rval)
-        return rval
+        return serialize_history_dataset_collection(self, id_encoder, serialization_options)
 
     def to_dict(self, view="collection"):
         original_dict_value = super().to_dict(view=view)
@@ -8952,20 +8906,7 @@ class DatasetCollectionElement(Base, Dictifiable, Serializable):
         return new_element
 
     def _serialize(self, id_encoder, serialization_options):
-        rval = dict_for(
-            self,
-            element_type=self.element_type,
-            element_index=self.element_index,
-            element_identifier=self.element_identifier,
-            columns=self.columns,
-        )
-        serialization_options.attach_identifier(id_encoder, self, rval)
-        element_obj = self.element_object
-        if isinstance(element_obj, HistoryDatasetAssociation):
-            rval["hda"] = element_obj.serialize(id_encoder, serialization_options, for_link=True)
-        else:
-            rval["child_collection"] = element_obj.serialize(id_encoder, serialization_options)
-        return rval
+        return serialize_dataset_collection_element(self, id_encoder, serialization_options)
 
 
 class Event(Base, RepresentById):

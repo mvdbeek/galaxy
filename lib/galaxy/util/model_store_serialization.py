@@ -267,3 +267,87 @@ def serialize_library_dataset(
     )
     serialize_dataset_instance_files(ldda, id_encoder, serialization_options, attrs)
     return attrs
+
+
+def serialize_link(
+    obj: Any, model_class: str, id_encoder: IdEncoder, serialization_options: SerializationOptions
+) -> dict[str, Any]:
+    """Serialize a reference to ``obj``, which is serialized elsewhere."""
+    return _with_identifier({"model_class": model_class}, obj, id_encoder, serialization_options)
+
+
+def serialize_dataset_collection(
+    collection: Any, id_encoder: IdEncoder, serialization_options: SerializationOptions
+) -> dict[str, Any]:
+    attrs = {
+        "model_class": "DatasetCollection",
+        "type": collection.collection_type,
+        "populated_state": collection.populated_state,
+        "populated_state_message": collection.populated_state_message,
+        "column_definitions": collection.column_definitions,
+        "elements": [e.serialize(id_encoder, serialization_options) for e in collection.elements],
+    }
+    return _with_identifier(attrs, collection, id_encoder, serialization_options)
+
+
+def serialize_dataset_collection_element(
+    element: Any, id_encoder: IdEncoder, serialization_options: SerializationOptions
+) -> dict[str, Any]:
+    attrs = {
+        "model_class": "DatasetCollectionElement",
+        "element_type": element.element_type,
+        "element_index": element.element_index,
+        "element_identifier": element.element_identifier,
+        "columns": element.columns,
+    }
+    _with_identifier(attrs, element, id_encoder, serialization_options)
+    if element.element_type == "hda":
+        attrs["hda"] = serialize_link(element.hda, "HistoryDatasetAssociation", id_encoder, serialization_options)
+    else:
+        attrs["child_collection"] = element.element_object.serialize(id_encoder, serialization_options)
+    return attrs
+
+
+def serialize_history_dataset_collection(
+    hdca: Any, id_encoder: IdEncoder, serialization_options: SerializationOptions
+) -> dict[str, Any]:
+    attrs: dict[str, Any] = {
+        "model_class": "HistoryDatasetCollectionAssociation",
+        "display_name": hdca.display_name(),
+        "state": hdca.state,
+        "hid": hdca.hid,
+        "collection": hdca.collection.serialize(id_encoder, serialization_options),
+        "implicit_output_name": hdca.implicit_output_name,
+        "tags": hdca.make_tag_string_list(),
+    }
+    if hdca.history:
+        attrs["history_encoded_id"] = serialization_options.get_identifier(id_encoder, hdca.history)
+
+    implicit_input_collections = []
+    for implicit_input_collection in hdca.implicit_input_collections:
+        input_hdca = implicit_input_collection.input_dataset_collection
+        implicit_input_collections.append(
+            {
+                "name": implicit_input_collection.name,
+                "input_dataset_collection": serialization_options.get_identifier(id_encoder, input_hdca),
+            }
+        )
+    if implicit_input_collections:
+        attrs["implicit_input_collections"] = implicit_input_collections
+    if hdca.implicit_collection_jobs:
+        attrs["implicit_collection_jobs"] = serialization_options.get_identifier(
+            id_encoder, hdca.implicit_collection_jobs
+        )
+
+    # Handle copied_from_history_dataset_association information...
+    copied_from_history_dataset_collection_association_chain = []
+    src_hdca = hdca
+    while src_hdca.copied_from_history_dataset_collection_association:
+        src_hdca = src_hdca.copied_from_history_dataset_collection_association
+        copied_from_history_dataset_collection_association_chain.append(
+            serialization_options.get_identifier(id_encoder, src_hdca)
+        )
+    attrs["copied_from_history_dataset_collection_association_id_chain"] = (
+        copied_from_history_dataset_collection_association_chain
+    )
+    return _with_identifier(attrs, hdca, id_encoder, serialization_options)
