@@ -7,8 +7,8 @@ from typing import (
 from sqlalchemy import select
 
 from galaxy import model
+from galaxy.job_execution.model_discovery import persist_target_to_export_store
 from galaxy.model import store
-from galaxy.model.store.discover import persist_target_to_export_store
 from galaxy.model.unittest_utils import GalaxyDataTestApp
 
 

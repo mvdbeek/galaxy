@@ -9,26 +9,10 @@ galaxy.model.store package
 Submodules
 ----------
 
-galaxy.model.store.build\_objects module
-----------------------------------------
-
-.. automodule:: galaxy.model.store.build_objects
-   :members:
-   :show-inheritance:
-   :undoc-members:
-
 galaxy.model.store.datasets\_mapping module
 -------------------------------------------
 
 .. automodule:: galaxy.model.store.datasets_mapping
-   :members:
-   :show-inheritance:
-   :undoc-members:
-
-galaxy.model.store.discover module
-----------------------------------
-
-.. automodule:: galaxy.model.store.discover
    :members:
    :show-inheritance:
    :undoc-members:

@@ -18,6 +18,14 @@ Subpackages
 Submodules
 ----------
 
+galaxy.job\_execution.build\_objects module
+-------------------------------------------
+
+.. automodule:: galaxy.job_execution.build_objects
+   :members:
+   :show-inheritance:
+   :undoc-members:
+
 galaxy.job\_execution.compute\_environment module
 -------------------------------------------------
 
@@ -38,6 +46,14 @@ galaxy.job\_execution.datasets module
 -------------------------------------
 
 .. automodule:: galaxy.job_execution.datasets
+   :members:
+   :show-inheritance:
+   :undoc-members:
+
+galaxy.job\_execution.model\_discovery module
+---------------------------------------------
+
+.. automodule:: galaxy.job_execution.model_discovery
    :members:
    :show-inheritance:
    :undoc-members:

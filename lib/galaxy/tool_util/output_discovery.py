@@ -5,7 +5,7 @@ A tool describes how to discover the files of an output with ``discover_datasets
 the files in the job's working directory, or from the datasets the job lists in its
 ``galaxy.json`` (:mod:`galaxy.tool_util.provided_metadata`). This module finds those
 files and what their names or entries say about the datasets to create for them.
-Creating the datasets is up to :mod:`galaxy.datatypes.dataset_discovery`.
+Creating the datasets is up to :mod:`galaxy.job_execution.dataset_discovery`.
 """
 
 import operator

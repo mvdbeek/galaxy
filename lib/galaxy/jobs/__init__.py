@@ -69,6 +69,9 @@ from galaxy.job_execution.compute_environment import (
     SharedComputeEnvironment,
 )
 from galaxy.job_execution.datasets import DatasetPath
+from galaxy.job_execution.model_discovery import (
+    MaxDiscoveredFilesExceededError,
+)
 from galaxy.job_execution.output_collect import (
     escape_preserving_wildcards,
     PermissionProvider,
@@ -118,9 +121,6 @@ from galaxy.model import (
 )
 from galaxy.model.metadata import MetadataTempFilePathError
 from galaxy.model.store import copy_dataset_instance_metadata_attributes
-from galaxy.model.store.discover import (
-    MaxDiscoveredFilesExceededError,
-)
 from galaxy.objectstore import (
     is_user_object_store,
     ObjectStorePopulator,

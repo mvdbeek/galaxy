@@ -13,17 +13,7 @@ from typing import (
 )
 
 from galaxy.exceptions import RequestParameterInvalidException
-from galaxy.job_execution.output_format import resolve_format_source
-from galaxy.model import (
-    Dataset,
-    DatasetInstance,
-    HistoryDatasetAssociation,
-    HistoryDatasetCollectionAssociation,
-)
-from galaxy.model.dataset_collections import builder
-from galaxy.model.dataset_collections.structure import UninitializedTree
-from galaxy.model.dataset_collections.type_description import COLLECTION_TYPE_DESCRIPTION_FACTORY
-from galaxy.model.store.discover import (
+from galaxy.job_execution.model_discovery import (
     get_required_item,
     MaxDiscoveredFilesExceededError,
     MetadataSourceProvider as AbstractMetadataSourceProvider,
@@ -36,6 +26,16 @@ from galaxy.model.store.discover import (
     SessionlessModelPersistenceContext,
     UNSET,
 )
+from galaxy.job_execution.output_format import resolve_format_source
+from galaxy.model import (
+    Dataset,
+    DatasetInstance,
+    HistoryDatasetAssociation,
+    HistoryDatasetCollectionAssociation,
+)
+from galaxy.model.dataset_collections import builder
+from galaxy.model.dataset_collections.structure import UninitializedTree
+from galaxy.model.dataset_collections.type_description import COLLECTION_TYPE_DESCRIPTION_FACTORY
 from galaxy.objectstore import ObjectStore
 from galaxy.tool_util.output_discovery import (
     CollectorT,

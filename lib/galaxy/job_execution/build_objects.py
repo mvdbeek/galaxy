@@ -7,8 +7,8 @@ import yaml
 
 import galaxy.model
 from galaxy.datatypes.registry import example_datatype_registry_for_sample
+from galaxy.job_execution.model_discovery import persist_target_to_export_store
 from galaxy.model import store
-from galaxy.model.store.discover import persist_target_to_export_store
 from galaxy.objectstore import build_object_store_from_config
 from galaxy.util.bunch import Bunch
 

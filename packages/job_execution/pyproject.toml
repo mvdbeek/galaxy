@@ -49,6 +49,7 @@ test = [
 ]
 
 [project.scripts]
+galaxy-build-objects = "galaxy.job_execution.build_objects:main"
 galaxy-set-metadata = "galaxy.job_execution.set_metadata:set_metadata"
 galaxy-container-monitor = "galaxy.job_execution.container_monitor:main"
 
