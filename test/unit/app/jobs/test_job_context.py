@@ -10,12 +10,10 @@ import pytest
 
 from galaxy import model
 from galaxy.exceptions import RequestParameterInvalidException
-from galaxy.job_execution.output_collect import (
-    collect_dynamic_outputs,
-    dataset_collector,
-)
+from galaxy.job_execution.output_collect import collect_dynamic_outputs
 from galaxy.model.dataset_collections import builder
 from galaxy.schema.states import JobState
+from galaxy.tool_util.output_discovery import dataset_collector
 from galaxy.tool_util.parser.output_collection_def import (
     FilePatternDatasetCollectionDescription,
     ToolProvidedMetadataDatasetCollection,
