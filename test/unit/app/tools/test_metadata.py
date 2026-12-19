@@ -607,6 +607,20 @@ class TestMetadata(TestCase, tools_support.UsesTools):
         differences = self._compare_metadata_paths(SET_METADATA_WITH_WRONG_OUTPUT_FILE)
         assert [difference["name"] for difference in differences] == [name]
 
+    @pytest.mark.parametrize("metadata_strategy", ["directory", "extended"])
+    def test_metadata_without_model_sniffs_output_datatype(self, metadata_strategy):
+        self._setup_metadata_output(metadata_strategy, "_sniff_", "1.bam")
+
+        assert self._compare_metadata_paths() == []
+        assert self._metadata_result("out_file1") == [True, "Metadata has been set successfully"]
+        if metadata_strategy == "extended":
+            with open(
+                os.path.join(self.job_working_directory, "metadata", "outputs_populated", "datasets_attrs.txt")
+            ) as f:
+                (dataset_attrs,) = json.load(f)
+            assert dataset_attrs["extension"] == "bam"
+            assert dataset_attrs["metadata"]["bam_index"]
+
     def test_metadata_without_model_sets_composite_output_metadata(self):
         self._setup_composite_output()
 

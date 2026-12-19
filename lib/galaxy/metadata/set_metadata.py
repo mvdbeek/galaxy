@@ -1162,8 +1162,9 @@ def _ensure_supported_output(
             if element.get("object_id") == dataset.id and element.get("ext"):
                 extensions.add(element["ext"])
     for extension in extensions:
-        if extension == "_sniff_":
-            raise UnsupportedOutputError(f"The datatype of output {output_name} is sniffed")
+        if extension == "_sniff_" and dataset.dataset.store_by != "uuid":
+            # The datatype it sniffs may have metadata files.
+            raise UnsupportedOutputError(f"The datatype of output {output_name} is sniffed, and files are stored by id")
         datatype = dataset.datatypes_registry.get_datatype_by_extension_or_default(extension)
         if dataset.dataset.store_by != "uuid" and any(
             isinstance(spec.param, FileParameter) for spec in datatype.metadata_spec.values()
