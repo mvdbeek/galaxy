@@ -914,11 +914,13 @@ class JobOutputs:
                 self.job_context, self.outputs, self.output_collections, self.job
             )
             context.finish_job(self.job)
-            context.record_unnamed_outputs(
-                context.tool_provided_metadata.get_unnamed_outputs(), self.job_context.job_working_directory
-            )
+        # The outputs the job lists in its galaxy.json are set from the files it lists there.
+        context.record_unnamed_outputs(
+            context.tool_provided_metadata.get_unnamed_outputs(), context.tool_job_working_directory / "working"
+        )
+        set_meta_kwds = None
         for output_name, output_dict in context.metadata_params["outputs"].items():
-            set_output_metadata(context, output_name, output_dict, self.outputs[output_name])
+            set_meta_kwds = set_output_metadata(context, output_name, output_dict, self.outputs[output_name])
             if not self.export_store:
                 results_path = context.tool_job_working_directory / "metadata" / f"metadata_results_{output_name}"
                 with open(results_path) as f:
@@ -929,8 +931,18 @@ class JobOutputs:
             self.export_store.push_metadata_files()
             self.export_store.finalize(discovery_failed=discovery_failed)
         else:
-            # The model path rewrites the job's galaxy.json after setting metadata on the datasets it provides.
-            context.tool_provided_metadata.rewrite()
+            # As set_metadata_portable, with the set_meta keyword arguments of the last output.
+            def set_meta(new_dataset_instance, file_dict):
+                context.set_meta(new_dataset_instance, file_dict, set_meta_kwds)
+
+            tool_job_working_directory = context.tool_job_working_directory
+            write_job_metadata(
+                tool_job_working_directory,
+                tool_job_working_directory / context.metadata_params["job_metadata"],
+                set_meta,
+                context.tool_provided_metadata,
+                partial(OutputDataset.for_file, context.datatypes_registry),
+            )
 
 
 def load_job_outputs(tool_job_working_directory: Path) -> JobOutputs:
@@ -945,15 +957,14 @@ def load_job_outputs(tool_job_working_directory: Path) -> JobOutputs:
     outputs = metadata_params["outputs"]
     tool_provided_metadata = load_tool_provided_metadata(tool_job_working_directory, metadata_params)
     may_create_datasets = False
+    if tool_provided_metadata.get_unnamed_outputs() and not metadata_params.get("allows_unnamed_outputs", True):
+        # set_metadata_portable fails the job with a job message.
+        raise UnsupportedOutputError("The tool may not provide outputs it does not declare")
     if extended_metadata_collection:
         # With extended metadata the metadata process discovers outputs, in directory mode Galaxy does.
         may_create_datasets = _ensure_supported_discovery(
             tool_job_working_directory, metadata_params, tool_provided_metadata
         )
-    elif tool_provided_metadata.get_unnamed_outputs() or any(
-        True for _ in tool_provided_metadata.get_new_datasets_for_metadata_collection()
-    ):
-        raise UnsupportedOutputError("The job provided datasets that are not among its outputs")
     try:
         ensure_output_paths_in_job_directory(tool_job_working_directory, metadata_params)
     except OutputCollectionSecurityError as e:
@@ -1087,9 +1098,6 @@ def _ensure_supported_unnamed_outputs(
     unnamed_outputs = tool_provided_metadata.get_unnamed_outputs()
     if not unnamed_outputs:
         return False
-    if not metadata_params.get("allows_unnamed_outputs", True):
-        # set_metadata_portable fails the job with a job message.
-        raise UnsupportedOutputError("The tool may not provide outputs it does not declare")
     output_ids = {
         output["id"]
         for output in metadata_params["outputs"].values()
@@ -1236,21 +1244,43 @@ def load_job_metadata(
     return parse_tool_provided_metadata(job_metadata, provided_metadata_style=provided_metadata_style)
 
 
-def write_job_metadata(tool_job_working_directory, job_metadata, set_meta, tool_provided_metadata):
+class NewDatasetInstance(Protocol):
+    def __call__(
+        self, id: int, file_name: str, extra_files_path: str | None, extension: str
+    ) -> HistoryDatasetAssociation | OutputDataset: ...
+
+
+def new_model_dataset_instance(
+    id: int, file_name: str, extra_files_path: str | None, extension: str
+) -> HistoryDatasetAssociation:
+    """Return a history dataset for a file the job lists in its galaxy.json, to set its metadata on."""
+    new_dataset = Dataset(id=id, external_filename=file_name)
+    if extra_files_path is not None:
+        new_dataset._extra_files_path = extra_files_path
+    new_dataset.state = new_dataset.states.OK
+    return HistoryDatasetAssociation(id=id, dataset=new_dataset, extension=extension)
+
+
+def write_job_metadata(
+    tool_job_working_directory,
+    job_metadata,
+    set_meta,
+    tool_provided_metadata,
+    new_dataset_instance: NewDatasetInstance = new_model_dataset_instance,
+):
     for i, file_dict in enumerate(tool_provided_metadata.get_new_datasets_for_metadata_collection(), start=1):
         filename = file_dict["filename"]
         new_dataset_filename = os.path.join(tool_job_working_directory, "working", filename)
-        new_dataset = Dataset(id=-i, external_filename=new_dataset_filename)
         extra_files = file_dict.get("extra_files", None)
+        extra_files_path = None
         if extra_files is not None:
-            new_dataset._extra_files_path = os.path.join(tool_job_working_directory, "outputs", extra_files)
-        new_dataset.state = new_dataset.states.OK
-        new_dataset_instance = HistoryDatasetAssociation(
-            id=-i, dataset=new_dataset, extension=file_dict.get("ext", "data")
+            extra_files_path = os.path.join(tool_job_working_directory, "outputs", extra_files)
+        dataset_instance = new_dataset_instance(
+            -i, new_dataset_filename, extra_files_path, file_dict.get("ext", "data")
         )
-        set_meta(new_dataset_instance, file_dict)
+        set_meta(dataset_instance, file_dict)
         file_dict["metadata"] = json.loads(
-            new_dataset_instance.metadata.to_JSON_dict()
+            dataset_instance.metadata.to_JSON_dict()
         )  # storing metadata in external form, need to turn back into dict, then later jsonify
 
     tool_provided_metadata.rewrite()

@@ -288,6 +288,23 @@ class OutputDataset(UsesDatasetAndDatatype):
             datatypes_registry,
         )
 
+    @classmethod
+    def for_file(
+        cls, datatypes_registry: "Registry", id: int, file_name: str, extra_files_path: str | None, extension: str
+    ) -> Self:
+        """Return a dataset for a file the job lists in its galaxy.json, as ``new_model_dataset_instance`` does."""
+        dataset_instance = cls(
+            {
+                "id": id,
+                "extension": extension,
+                "metadata": {},
+                "dataset": {"id": id, "external_filename": file_name, "state": DatasetState.OK},
+            },
+            datatypes_registry,
+        )
+        dataset_instance.dataset._extra_files_path = extra_files_path
+        return dataset_instance
+
     @property
     def datatypes_registry(self) -> "Registry":
         return self._datatypes_registry

@@ -621,6 +621,20 @@ class TestMetadata(TestCase, tools_support.UsesTools):
             assert dataset_attrs["extension"] == "bam"
             assert dataset_attrs["metadata"]["bam_index"]
 
+    def test_metadata_without_model_sets_new_primary_dataset_metadata(self):
+        self._setup_new_primary_dataset()
+
+        assert self._compare_metadata_paths() == []
+        with open(os.path.join(self.tool_working_directory, "galaxy.json")) as f:
+            new_primary_dataset = json.loads(f.readline())
+        assert new_primary_dataset["metadata"]["columns"] == 2
+
+    @pytest.mark.skipif(sys.version_info < (3, 15), reason="The metadata process imports lazily from Python 3.15")
+    def test_new_primary_dataset_metadata_does_not_import_model(self):
+        self._setup_new_primary_dataset()
+
+        self._assert_metadata_set_without_importing_model("out_file1")
+
     def test_metadata_without_model_sets_composite_output_metadata(self):
         self._setup_composite_output()
 
@@ -635,8 +649,9 @@ class TestMetadata(TestCase, tools_support.UsesTools):
             "outputs_populated/datasets_attrs.txt[0]/dataset/extra_files/Log"
         ]
 
-    def test_metadata_without_model_fills_in_uploaded_output(self):
-        self._setup_uploaded_output()
+    @pytest.mark.parametrize("metadata_strategy", ["directory", "extended"])
+    def test_metadata_without_model_fills_in_uploaded_output(self, metadata_strategy):
+        self._setup_uploaded_output(metadata_strategy)
 
         assert self._compare_metadata_paths() == []
         assert self._metadata_result("out_file1") == [True, "Metadata has been set successfully"]
@@ -1179,6 +1194,22 @@ class TestMetadata(TestCase, tools_support.UsesTools):
         self.metadata_command({"out_file1": output_dataset})
         self._write_job_files()
 
+    def _setup_new_primary_dataset(self):
+        """Set up a job that lists a new dataset in its galaxy.json, whose metadata Galaxy reads from there."""
+        self.app.config.metadata_strategy = "directory"
+        source_file_name = os.path.join(galaxy_directory(), "test/functional/tools/for_workflows/cat.xml")
+        self._init_tool_for_path(source_file_name)
+        self.tool.uses_tool_provided_metadata = True
+        output_dataset = self._create_output_dataset(extension="tabular")
+        self._write_output_dataset_contents(output_dataset, "1\t2\t3\n")
+        self.app.model.session.commit()
+        self.metadata_command({"out_file1": output_dataset})
+        self._write_work_dir_file("new.tabular", "1\t2\n3\t4\n")
+        self._write_galaxy_json(
+            json.dumps({"type": "new_primary_dataset", "filename": "new.tabular", "ext": "tabular"})
+        )
+        self._write_job_files()
+
     def _setup_composite_output(self):
         """Set up a job whose output is a composite dataset, whose files are its extra files."""
         self.app.config.metadata_strategy = "extended"
@@ -1231,9 +1262,9 @@ class TestMetadata(TestCase, tools_support.UsesTools):
             self._write_work_dir_file(f"{designation}.report.tsv", contents)
         self._write_job_files()
 
-    def _setup_uploaded_output(self):
+    def _setup_uploaded_output(self, metadata_strategy="extended"):
         """Set up a job that lists the file it fetched for its output in its galaxy.json, as a data fetch job does."""
-        self.app.config.metadata_strategy = "extended"
+        self.app.config.metadata_strategy = metadata_strategy
         source_file_name = os.path.join(galaxy_directory(), "test/functional/tools/for_workflows/cat.xml")
         self._init_tool_for_path(source_file_name)
         self.tool.uses_tool_provided_metadata = True
