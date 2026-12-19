@@ -3,7 +3,7 @@ from typing import Any
 import pytest
 
 from galaxy.exceptions import RequestParameterInvalidException
-from galaxy.model.dataset_collections.types.sample_sheet_util import (
+from galaxy.tool_util.dataset_collections.types.sample_sheet_util import (
     column_definitions_compatible as real_column_definitions_compatible,
     validate_column_definitions as real_validate_column_definitions,
     validate_row as real_validate_row,

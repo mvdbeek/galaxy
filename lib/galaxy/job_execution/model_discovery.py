@@ -96,6 +96,9 @@ class ModelBackedPersistenceContext(ModelPersistenceContext):
         hash_object.hash_value = hash_dict["hash_value"]
         return hash_object
 
+    def new_collection_builder(self, collection: galaxy.model.DatasetCollection) -> BoundCollectionBuilder:
+        return BoundCollectionBuilder(collection)
+
     def get_hda(self, object_id) -> galaxy.model.HistoryDatasetAssociation | None:
         sa_session = self.sa_session
         assert sa_session
@@ -271,7 +274,7 @@ def persist_elements_to_hdca(
     discovered_files: list[DiscoveredResult] = []
 
     collection = hdca.collection
-    root_collection_builder = BoundCollectionBuilder(collection)
+    root_collection_builder = model_persistence_context.new_collection_builder(collection)
 
     def add_to_discovered_files(elements, parent_identifiers=None, collection_builder=None):
         if collection_builder is None:

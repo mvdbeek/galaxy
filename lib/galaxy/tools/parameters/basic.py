@@ -50,8 +50,8 @@ from galaxy.model.dataset_collections.adapters import (
     TransientCollectionAdapterDatasetInstanceElement,
     validate_collection_adapter_src_dict,
 )
-from galaxy.model.dataset_collections.types.sample_sheet_util import column_definitions_compatible
 from galaxy.schema.fetch_data import FilesPayload
+from galaxy.tool_util.dataset_collections.types.sample_sheet_util import column_definitions_compatible
 from galaxy.tool_util.parameters.factory import get_color_value
 from galaxy.tool_util.parser import get_input_source as ensure_input_source
 from galaxy.tool_util.parser.util import (

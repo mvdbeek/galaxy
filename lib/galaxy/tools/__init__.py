@@ -79,7 +79,6 @@ from galaxy.model import (
     ToolRequest,
 )
 from galaxy.model.dataset_collections.matching import MatchingCollections
-from galaxy.model.dataset_collections.types.paired_or_unpaired import SINGLETON_IDENTIFIER
 from galaxy.model.dataset_collections.types.sample_sheet_workbook import _sample_sheet_to_list_collection_type
 from galaxy.objectstore import ObjectStorePopulator
 from galaxy.schema.credentials import CredentialsContext
@@ -90,6 +89,7 @@ from galaxy.schema.tool_outputs import (
 from galaxy.tool_shed.util.repository_util import get_installed_repository
 from galaxy.tool_shed.util.shed_util_common import set_image_paths
 from galaxy.tool_util.abstract_tool import AbstractTool
+from galaxy.tool_util.dataset_collections.types.paired_or_unpaired import SINGLETON_IDENTIFIER
 from galaxy.tool_util.deps import (
     build_dependency_manager,
     CachedDependencyManager,

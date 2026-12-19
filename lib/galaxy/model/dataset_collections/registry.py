@@ -1,37 +1,22 @@
+from typing import Any
+
 from galaxy import model
-from .types import (
-    BaseDatasetCollectionType,
-    paired,
-    paired_or_unpaired,
-    record,
-    sample_sheet,
-)
-from .types.list import ListDatasetCollectionType
-
-PLUGIN_CLASSES: list[type[BaseDatasetCollectionType]] = [
-    ListDatasetCollectionType,
-    paired.PairedDatasetCollectionType,
-    record.RecordDatasetCollectionType,
-    paired_or_unpaired.PairedOrUnpairedDatasetCollectionType,
-    sample_sheet.SampleSheetDatasetCollectionType,
-]
+from galaxy.tool_util.dataset_collections import registry
 
 
-class DatasetCollectionTypesRegistry:
-    def __init__(self):
-        self.__plugins = {p.collection_type: p() for p in PLUGIN_CLASSES}
-
-    def get(self, plugin_type):
-        return self.__plugins[plugin_type]
-
-    def prototype(self, plugin_type, fields=None):
+class DatasetCollectionTypesRegistry(registry.DatasetCollectionTypesRegistry):
+    def prototype(self, plugin_type: str, fields: list[dict[str, Any]] | None = None) -> model.DatasetCollection:
         plugin_type_object = self.get(plugin_type)
-        if not hasattr(plugin_type_object, "prototype_elements"):
+        if not hasattr(plugin_type_object, "prototype_element_identifiers"):
             raise Exception(f"Cannot pre-determine structure for collection of type {plugin_type}")
 
         dataset_collection = model.DatasetCollection()
-        for e in plugin_type_object.prototype_elements(fields=fields):
-            e.collection = dataset_collection
+        for identifier in plugin_type_object.prototype_element_identifiers(fields=fields):
+            element = model.DatasetCollectionElement(
+                element=model.HistoryDatasetAssociation(),
+                element_identifier=identifier,
+            )
+            element.collection = dataset_collection
         return dataset_collection
 
 

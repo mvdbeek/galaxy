@@ -113,14 +113,6 @@ galaxy.model.dataset\_collections.subcollections module
    :show-inheritance:
    :undoc-members:
 
-galaxy.model.dataset\_collections.type\_description module
-----------------------------------------------------------
-
-.. automodule:: galaxy.model.dataset_collections.type_description
-   :members:
-   :show-inheritance:
-   :undoc-members:
-
 galaxy.model.dataset\_collections.workbook\_util module
 -------------------------------------------------------
 

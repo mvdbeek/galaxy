@@ -32,6 +32,10 @@ from galaxy.schema.states import (
     DatasetState,
     JobState,
 )
+from galaxy.tool_util.dataset_collections.builder import (
+    BoundCollectionBuilder,
+    CollectionBuilder,
+)
 from galaxy.tool_util.output_discovery import (
     discover_target_directory,
     DiscoveredDeferredFile,
@@ -59,10 +63,6 @@ if TYPE_CHECKING:
         DatasetInstance,
         Job,
         LibraryFolder,
-    )
-    from galaxy.model.dataset_collections.builder import (
-        BoundCollectionBuilder,
-        CollectionBuilder,
     )
     from galaxy.model.store import SessionlessContext
 
@@ -577,6 +577,10 @@ class ModelPersistenceContext(metaclass=abc.ABCMeta):
     @abc.abstractmethod
     def new_dataset_hash(self, hash_dict: dict[str, Any]) -> Any:
         """Return a hash of a discovered dataset's dataset, as its ``hashes`` hold them."""
+
+    @abc.abstractmethod
+    def new_collection_builder(self, collection: Any) -> "BoundCollectionBuilder":
+        """Return a builder that populates ``collection`` with the datasets discovered for its elements."""
 
     @abc.abstractmethod
     def get_hda(self, object_id) -> Any:

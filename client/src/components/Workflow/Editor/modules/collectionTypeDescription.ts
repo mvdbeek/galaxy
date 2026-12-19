@@ -11,7 +11,7 @@
      input slot), e.g. mappingConstraints in terminals.ts.
 
    Mirrors the Python implementation in
-   lib/galaxy/model/dataset_collections/type_description.py — keep in sync.
+   lib/galaxy/tool_util/dataset_collections/type_description.py — keep in sync.
    See lib/galaxy/model/dataset_collections/types/collection_semantics.yml
    "Type Compatibility Algebra" for the lattice diagram and worked examples.
 

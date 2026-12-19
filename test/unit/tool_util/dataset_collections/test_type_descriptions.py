@@ -1,7 +1,7 @@
 import pytest
 
 from galaxy.exceptions import RequestParameterInvalidException
-from galaxy.model.dataset_collections.type_description import CollectionTypeDescriptionFactory
+from galaxy.tool_util.dataset_collections.type_description import CollectionTypeDescriptionFactory
 
 factory = CollectionTypeDescriptionFactory(None)
 

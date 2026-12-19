@@ -1,11 +1,16 @@
+from collections.abc import Iterable
 from typing import (
+    Any,
     cast,
 )
 
 from galaxy.exceptions import RequestParameterMissingException
-from galaxy.model import DatasetCollectionElement
 from galaxy.tool_util_models.sample_sheet import SampleSheetRow
-from . import BaseDatasetCollectionType
+from . import (
+    BaseDatasetCollectionType,
+    CollectionElementDescription,
+    DatasetInstanceMapping,
+)
 from .sample_sheet_util import validate_row
 
 
@@ -14,7 +19,9 @@ class SampleSheetDatasetCollectionType(BaseDatasetCollectionType):
 
     collection_type = "sample_sheet"
 
-    def generate_elements(self, dataset_instances, **kwds):
+    def generate_elements(
+        self, dataset_instances: DatasetInstanceMapping, **kwds: Any
+    ) -> Iterable[CollectionElementDescription]:
         rows = cast(dict[str, SampleSheetRow | None] | None, kwds.get("rows", None))
         column_definitions = kwds.get("column_definitions", None)
         if not column_definitions:
@@ -31,9 +38,4 @@ class SampleSheetDatasetCollectionType(BaseDatasetCollectionType):
         for identifier, element in dataset_instances.items():
             columns = rows.get(identifier)
             validate_row(columns, column_definitions, all_element_identifiers)
-            association = DatasetCollectionElement(
-                element=element,
-                element_identifier=identifier,
-                columns=columns,
-            )
-            yield association
+            yield CollectionElementDescription(identifier, element, columns)

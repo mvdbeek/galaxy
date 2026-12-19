@@ -25,13 +25,12 @@ from galaxy.job_execution.dataset_discovery import (
 )
 from galaxy.job_execution.model_discovery import persist_elements_to_hdca
 from galaxy.job_execution.output_format import resolve_format_source
-from galaxy.model.dataset_collections import builder
 from galaxy.model.dataset_collections.structure import UninitializedTree
-from galaxy.model.dataset_collections.type_description import COLLECTION_TYPE_DESCRIPTION_FACTORY
 from galaxy.schema.states import (
     DatasetState,
     JobState,
 )
+from galaxy.tool_util.dataset_collections.type_description import COLLECTION_TYPE_DESCRIPTION_FACTORY
 from galaxy.tool_util.output_discovery import (
     CollectorT,
     dataset_collector,
@@ -193,7 +192,7 @@ def collect_dynamic_outputs(
         collection.element_count = None
 
         try:
-            collection_builder = builder.BoundCollectionBuilder(collection)
+            collection_builder = job_context.new_collection_builder(collection)
             dataset_collectors = [
                 dataset_collector(description) for description in output_collection_def.dataset_collector_descriptions
             ]

@@ -18,8 +18,8 @@ Three operations on collection types, each answering a distinct question:
 The TypeScript equivalents live in
 ``client/src/components/Workflow/Editor/modules/collectionTypeDescription.ts``
 and must stay in sync (``accepts`` / ``compatible`` / ``canMapOver``). See
-``types/collection_semantics.yml`` "Type Compatibility Algebra" for the
-lattice diagram and worked examples.
+``lib/galaxy/model/dataset_collections/types/collection_semantics.yml``
+"Type Compatibility Algebra" for the lattice diagram and worked examples.
 """
 
 import re

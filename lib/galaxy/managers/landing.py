@@ -22,10 +22,6 @@ from galaxy.model import (
     ToolLandingRequest as ToolLandingRequestModel,
     WorkflowLandingRequest as WorkflowLandingRequestModel,
 )
-from galaxy.model.dataset_collections.types.sample_sheet_util import (
-    validate_column_definitions,
-    validate_row,
-)
 from galaxy.model.scoped_session import galaxy_scoped_session
 from galaxy.schema.fetch_data import encode_fetch_request_ids
 from galaxy.schema.schema import (
@@ -44,6 +40,10 @@ from galaxy.security.vault import (
 from galaxy.structured_app import (
     MinimalManagerApp,
     StructuredApp,
+)
+from galaxy.tool_util.dataset_collections.types.sample_sheet_util import (
+    validate_column_definitions,
+    validate_row,
 )
 from galaxy.tool_util.parameters import (
     landing_decode,

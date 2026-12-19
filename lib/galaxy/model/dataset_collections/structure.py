@@ -12,7 +12,7 @@ if TYPE_CHECKING:
         DatasetCollection,
         HistoryDatasetCollectionAssociation,
     )
-    from .type_description import CollectionTypeDescription
+    from galaxy.tool_util.dataset_collections.type_description import CollectionTypeDescription
 
     CollectionLike: TypeAlias = DatasetCollectionElement | HistoryDatasetCollectionAssociation
 

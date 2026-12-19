@@ -1,5 +1,5 @@
 from galaxy.model.dataset_collections.structure import get_structure
-from galaxy.model.dataset_collections.type_description import CollectionTypeDescriptionFactory
+from galaxy.tool_util.dataset_collections.type_description import CollectionTypeDescriptionFactory
 from .test_matching import (
     list_instance,
     list_of_lists_instance,

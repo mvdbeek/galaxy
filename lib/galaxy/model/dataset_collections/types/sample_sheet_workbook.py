@@ -46,12 +46,12 @@ from galaxy.model.dataset_collections.workbook_util import (
     ReadOnlyWorkbook,
     set_column_width,
 )
+from galaxy.tool_util.dataset_collections.types.sample_sheet_util import SampleSheetColumnDefinitionModel
 from galaxy.tool_util_models.sample_sheet import SampleSheetColumnValueT
 from galaxy.util import (
     string_as_bool,
     string_as_bool_or_none,
 )
-from .sample_sheet_util import SampleSheetColumnDefinitionModel
 
 if TYPE_CHECKING:
     from galaxy.model import (

@@ -537,6 +537,9 @@ class OutputsJobContext(MetadataProcessJobContext, BaseJobContext):
     def new_library_dataset(self, library_folder: Any, name: Any, extension: str, dbkey: Any) -> Any:
         raise NotImplementedError("Creating datasets needs the model")
 
+    def new_collection_builder(self, collection: Any) -> Any:
+        raise NotImplementedError("Populating collections needs the model")
+
     def create_hdca(self, name: str, structure: Any) -> Any:
         raise NotImplementedError("Creating collections needs the model")
 

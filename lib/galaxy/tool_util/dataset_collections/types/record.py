@@ -1,17 +1,12 @@
 from collections.abc import Iterable
-from typing import (
-    TYPE_CHECKING,
-)
+from typing import Any
 
 from galaxy.exceptions import RequestParameterMissingException
-from galaxy.model import (
-    DatasetCollectionElement,
-    HistoryDatasetAssociation,
+from . import (
+    BaseDatasetCollectionType,
+    CollectionElementDescription,
+    DatasetInstanceMapping,
 )
-from ..types import BaseDatasetCollectionType
-
-if TYPE_CHECKING:
-    from . import DatasetInstanceMapping
 
 
 class RecordDatasetCollectionType(BaseDatasetCollectionType):
@@ -20,8 +15,8 @@ class RecordDatasetCollectionType(BaseDatasetCollectionType):
     collection_type = "record"
 
     def generate_elements(
-        self, dataset_instances: "DatasetInstanceMapping", **kwds
-    ) -> Iterable[DatasetCollectionElement]:
+        self, dataset_instances: DatasetInstanceMapping, **kwds: Any
+    ) -> Iterable[CollectionElementDescription]:
         fields = kwds.get("fields", None)
         if fields is None:
             raise RequestParameterMissingException("Missing or null parameter 'fields' required for record types.")
@@ -34,22 +29,14 @@ class RecordDatasetCollectionType(BaseDatasetCollectionType):
                 self._validation_failed("Supplied element do not match fields.")
 
             # TODO: validate type and such.
-            association = DatasetCollectionElement(
-                element=element,
-                element_identifier=identifier,
-            )
-            yield association
+            yield CollectionElementDescription(identifier, element)
             index += 1
 
-    def prototype_elements(self, fields=None, **kwds):
+    def prototype_element_identifiers(self, fields: list[dict[str, Any]] | None = None, **kwds: Any) -> Iterable[str]:
         if fields is None:
             raise RequestParameterMissingException("Missing or null parameter 'fields' required for record types.")
         for field in fields:
             name = field.get("name", None)
             assert name
             assert field.get("type", "File")  # NS: this assert doesn't make sense as it is
-            field_dataset = DatasetCollectionElement(
-                element=HistoryDatasetAssociation(),
-                element_identifier=name,
-            )
-            yield field_dataset
+            yield name

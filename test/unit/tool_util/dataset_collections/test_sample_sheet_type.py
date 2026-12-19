@@ -4,12 +4,11 @@ from galaxy.exceptions import (
     RequestParameterInvalidException,
     RequestParameterMissingException,
 )
-from galaxy.model import HistoryDatasetAssociation
-from galaxy.model.dataset_collections.types.sample_sheet import SampleSheetDatasetCollectionType
+from galaxy.tool_util.dataset_collections.types.sample_sheet import SampleSheetDatasetCollectionType
 
 
 def _make_instances(*identifiers):
-    return {identifier: HistoryDatasetAssociation(extension="txt") for identifier in identifiers}
+    return {identifier: object() for identifier in identifiers}
 
 
 def test_generate_elements_no_column_definitions_no_rows():

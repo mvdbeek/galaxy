@@ -1,6 +1,8 @@
 from galaxy.model.dataset_collections import (
     matching,
     query,
+)
+from galaxy.tool_util.dataset_collections import (
     registry,
     type_description,
 )

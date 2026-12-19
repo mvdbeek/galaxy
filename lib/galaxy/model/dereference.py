@@ -26,11 +26,11 @@ from galaxy.model import (
     REQUESTED_TRANSFORM_ACTIONS,
     User,
 )
-from galaxy.model.dataset_collections.types.sample_sheet_util import (
+from galaxy.model.scoped_session import galaxy_scoped_session
+from galaxy.tool_util.dataset_collections.types.sample_sheet_util import (
     validate_column_definitions,
     validate_row,
 )
-from galaxy.model.scoped_session import galaxy_scoped_session
 from galaxy.tool_util_models.parameters import (
     CollectionElementCollectionRequestUri,
     CollectionElementDataRequestUri,

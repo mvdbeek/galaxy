@@ -8,9 +8,6 @@ from galaxy.model import (
     DatasetCollection,
     DatasetCollectionElement,
 )
-from galaxy.model.dataset_collections.types.sample_sheet_util import (
-    SampleSheetColumnDefinitionsModel,
-)
 from galaxy.model.dataset_collections.types.sample_sheet_workbook import (
     _list_to_sample_sheet_collection_type,
     CreateWorkbook,
@@ -25,6 +22,9 @@ from galaxy.model.dataset_collections.types.sample_sheet_workbook import (
     ParseWorkbook,
     ParseWorkbookForCollection,
     SAMPLE_SHEET_COLLECTION_TYPES,
+)
+from galaxy.tool_util.dataset_collections.types.sample_sheet_util import (
+    SampleSheetColumnDefinitionsModel,
 )
 from galaxy.util.resources import resource_path
 

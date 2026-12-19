@@ -9,7 +9,7 @@ from galaxy import (
     model,
 )
 from galaxy.managers.annotatable import serialized_annotation
-from galaxy.model.dataset_collections.types.sample_sheet_util import validate_column_definitions
+from galaxy.tool_util.dataset_collections.types.sample_sheet_util import validate_column_definitions
 from galaxy.util import string_as_bool
 
 log = logging.getLogger(__name__)
