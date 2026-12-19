@@ -67,6 +67,7 @@ from galaxy.metadata.output_datasets import (
     OutputDataset,
     OutputJob,
     OutputsExportStore,
+    OutputsJobContext,
     UnsupportedOutputError,
 )
 from galaxy.metadata.sessionless_job_context import SessionlessJobContext
@@ -891,15 +892,23 @@ class JobOutputs:
     outputs: dict[str, OutputDataset]
     job: OutputJob | None = None
     export_store: OutputsExportStore | None = None
+    job_context: OutputsJobContext | None = None
 
     def set_metadata(self) -> None:
         """Set the metadata of the outputs, and with extended metadata store and export them with the job.
 
+        With extended metadata, first fill in the outputs the job lists in its galaxy.json.
         In directory mode, raise if setting the metadata of an output failed.
         """
         context = self.context
+        discovery_failed = False
         if self.job:
+            assert self.job_context
+            discovery_failed = context.discover_outputs(self.job_context, self.outputs, {}, self.job)
             context.finish_job(self.job)
+            context.record_unnamed_outputs(
+                context.tool_provided_metadata.get_unnamed_outputs(), self.job_context.job_working_directory
+            )
         for output_name, output_dict in context.metadata_params["outputs"].items():
             set_output_metadata(context, output_name, output_dict, self.outputs[output_name])
             if not self.export_store:
@@ -910,7 +919,8 @@ class JobOutputs:
                     raise Exception(f"Setting metadata of output {output_name} failed: {message}")
         if self.export_store:
             self.export_store.push_metadata_files()
-            self.export_store.finalize()
+            # set_metadata_portable exports the job when discovery failed, so that Galaxy fails it.
+            self.export_store.finalize(export_job=discovery_failed)
         else:
             # The model path rewrites the job's galaxy.json after setting metadata on the datasets it provides.
             context.tool_provided_metadata.rewrite()
@@ -969,7 +979,19 @@ def load_job_outputs(tool_job_working_directory: Path) -> JobOutputs:
     job = OutputJob(jobs_attrs[0], datasets_attrs, exported.read(ATTRS_FILENAME_COLLECTIONS))
     context.export_store = export_store = OutputsExportStore(str(metadata_directory / "outputs_populated"), job)
     context.check_job_output(is_celery_task=False)
-    return JobOutputs(context, output_datasets, job, export_store)
+    assert object_store
+    job_context = OutputsJobContext(
+        metadata_params,
+        tool_provided_metadata,
+        output_datasets,
+        job,
+        export_store,
+        object_store,
+        datatypes_registry,
+        str(tool_job_working_directory / "working"),
+        context.final_job_state,
+    )
+    return JobOutputs(context, output_datasets, job, export_store, job_context)
 
 
 def _ensure_nothing_to_discover(
@@ -978,9 +1000,10 @@ def _ensure_nothing_to_discover(
     """Raise :class:`UnsupportedOutputError` if the job may have written outputs to discover.
 
     Discovered outputs become new datasets and collection elements, which needs the model.
+    The datasets a job lists in its galaxy.json for outputs Galaxy created before the job,
+    as a data fetch job does, are filled in without it.
     """
-    if tool_provided_metadata.get_unnamed_outputs():
-        raise UnsupportedOutputError("The job provided outputs the tool does not declare")
+    _ensure_unnamed_outputs_were_created(metadata_params, tool_provided_metadata)
     tool_dict = metadata_params["tool"]
     working_directory = tool_job_working_directory / "working"
     for output_name in metadata_params["outputs"]:
@@ -1007,6 +1030,35 @@ def _ensure_nothing_to_discover(
             raise UnsupportedOutputError(f"Output collection {collection_name} discovers its elements")
 
 
+def _ensure_unnamed_outputs_were_created(
+    metadata_params: dict[str, Any], tool_provided_metadata: BaseToolProvidedMetadata
+) -> None:
+    """Raise :class:`UnsupportedOutputError` unless the datasets in the job's galaxy.json are outputs of the job."""
+    unnamed_outputs = tool_provided_metadata.get_unnamed_outputs()
+    if not unnamed_outputs:
+        return
+    if not metadata_params.get("allows_unnamed_outputs", True):
+        # set_metadata_portable fails the job with a job message.
+        raise UnsupportedOutputError("The tool may not provide outputs it does not declare")
+    output_ids = {
+        output["id"]
+        for output in metadata_params["outputs"].values()
+        if output.get("model_class", "HistoryDatasetAssociation") == "HistoryDatasetAssociation"
+    }
+    for unnamed_output in unnamed_outputs:
+        if unnamed_output.get("destination", {}).get("type") != "hdas":
+            raise UnsupportedOutputError("The job provided datasets for a collection or a library")
+        for element in unnamed_output.get("elements", []):
+            if "elements" in element:
+                raise UnsupportedOutputError("The job provided nested datasets")
+            if element.get("object_id") not in output_ids:
+                raise UnsupportedOutputError("The job provided datasets that are not among its outputs")
+            if element.get("tags"):
+                raise UnsupportedOutputError("The job provided tags for a dataset")
+            if element.get("link_data_only"):
+                raise UnsupportedOutputError("The job provided a dataset to link to")
+
+
 def _is_default_dataset_collector(description: dict[str, Any]) -> bool:
     return (
         description.get("discover_via") == "pattern"
@@ -1026,17 +1078,23 @@ def _ensure_supported_output(
     if output_dict.get("model_class", "HistoryDatasetAssociation") != "HistoryDatasetAssociation":
         raise UnsupportedOutputError(f"Output {output_name} is not a history dataset")
     file_dict = tool_provided_metadata.get_dataset_meta(output_name, dataset.dataset.id, dataset.dataset.uuid)
-    extension = file_dict.get("ext", dataset.extension)
-    if extension == "_sniff_":
-        raise UnsupportedOutputError(f"The datatype of output {output_name} is sniffed")
-    datatype = dataset.datatypes_registry.get_datatype_by_extension_or_default(extension)
-    if datatype.composite_type:
-        raise UnsupportedOutputError(f"Output {output_name} is a composite dataset")
-    if dataset.dataset.store_by != "uuid" and any(
-        isinstance(spec.param, FileParameter) for spec in datatype.metadata_spec.values()
-    ):
-        # Without the model, metadata files have no id to store them by.
-        raise UnsupportedOutputError(f"Output {output_name} may have metadata files, which are stored by id")
+    extensions = {file_dict.get("ext", dataset.extension)}
+    # Discovering the datasets the job lists in its galaxy.json gives them the extension listed there.
+    for unnamed_output in tool_provided_metadata.get_unnamed_outputs():
+        for element in unnamed_output.get("elements", []):
+            if element.get("object_id") == dataset.id and element.get("ext"):
+                extensions.add(element["ext"])
+    for extension in extensions:
+        if extension == "_sniff_":
+            raise UnsupportedOutputError(f"The datatype of output {output_name} is sniffed")
+        datatype = dataset.datatypes_registry.get_datatype_by_extension_or_default(extension)
+        if datatype.composite_type:
+            raise UnsupportedOutputError(f"Output {output_name} is a composite dataset")
+        if dataset.dataset.store_by != "uuid" and any(
+            isinstance(spec.param, FileParameter) for spec in datatype.metadata_spec.values()
+        ):
+            # Without the model, metadata files have no id to store them by.
+            raise UnsupportedOutputError(f"Output {output_name} may have metadata files, which are stored by id")
 
 
 def validate_and_load_datatypes_config(datatypes_config):

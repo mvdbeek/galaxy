@@ -32,6 +32,11 @@ from galaxy.datatypes.metadata import (
     MetadataCollection,
     UnmappedMetadataFile,
 )
+from galaxy.job_execution.dataset_discovery import UnusedPermissionProvider
+from galaxy.job_execution.output_collect import (
+    BaseJobContext,
+    MetadataProcessJobContext,
+)
 from galaxy.objectstore.dataset_files import DatasetFiles
 from galaxy.schema.states import (
     DatasetState,
@@ -39,6 +44,7 @@ from galaxy.schema.states import (
 )
 from galaxy.tool_util.job_streams import JobStreams
 from galaxy.tool_util.output_checker import AnyJobMessage
+from galaxy.tool_util.provided_metadata import BaseToolProvidedMetadata
 from galaxy.util.model_store_directory import (
     ATTRS_FILENAME_COLLECTIONS,
     ATTRS_FILENAME_CONVERSIONS,
@@ -216,8 +222,11 @@ class OutputJob(JobStreams):
     job_stdout = ExportedAttribute[str | None](None)
     job_stderr = ExportedAttribute[str | None](None)
     job_messages = ExportedAttribute[list[AnyJobMessage] | None](None)
+    object_store_id = ExportedAttribute[str | None](None)
     # The ids of the job's outputs, by output name.
     output_dataset_mapping = ExportedAttribute[dict[str, list[int]]]()
+    # Galaxy does not export them, so its import leaves them unset.
+    object_store_id_overrides: dict[str, str | None] | None = None
 
     def __init__(
         self,
@@ -289,11 +298,14 @@ class OutputsExportStore:
                     # The file is already at its object store path.
                     metadata_element.update_from_file(None)
 
-    def finalize(self) -> None:
+    def finalize(self, export_job: bool = False) -> None:
+        """Write the model store, with the job if it created one of the datasets or ``export_job`` is set."""
         datasets_attrs = [dataset.serialize() for dataset in self.included_datasets.values()]
         # Like DirectoryModelExportStore, export the job if it created one of the datasets.
         output_ids = {output_id for output_ids in self.job.output_dataset_mapping.values() for output_id in output_ids}
-        jobs_attrs = [self.job.serialize()] if any(attrs["id"] in output_ids for attrs in datasets_attrs) else []
+        if not export_job:
+            export_job = any(attrs["id"] in output_ids for attrs in datasets_attrs)
+        jobs_attrs = [self.job.serialize()] if export_job else []
         # The files DirectoryModelExportStore writes for the outputs of a job.
         files: dict[str, list[dict[str, Any]]] = {
             ATTRS_FILENAME_DATASETS: datasets_attrs,
@@ -309,6 +321,119 @@ class OutputsExportStore:
         for file_name, attrs in files.items():
             self.directory.write(file_name, attrs)
         self.directory.write_export_attrs()
+
+
+class OutputsJobContext(MetadataProcessJobContext, BaseJobContext):
+    """The job context the metadata process discovers outputs with, without the model.
+
+    It fills in the outputs Galaxy created before the job for the datasets the job lists in
+    its galaxy.json, as a data fetch job does. It creates no datasets or collections:
+    :func:`galaxy.metadata.set_metadata.load_job_outputs` leaves jobs that need that to the model.
+    """
+
+    export_store: "OutputsExportStore"
+
+    def __init__(
+        self,
+        metadata_params: dict[str, Any],
+        tool_provided_metadata: BaseToolProvidedMetadata,
+        outputs: dict[str, OutputDataset],
+        job: OutputJob,
+        export_store: "OutputsExportStore",
+        object_store: "BaseObjectStore",
+        datatypes_registry: "Registry",
+        working_directory: str,
+        final_job_state: JobState,
+    ) -> None:
+        self._init_from_metadata_params(
+            metadata_params, tool_provided_metadata, final_job_state, metadata_params.get("max_discovered_files"), job
+        )
+        self._outputs_by_id = {output.id: output for output in outputs.values()}
+        self._datatypes_registry = datatypes_registry
+        self.export_store = export_store
+        self._object_store = object_store
+        self._permission_provider = UnusedPermissionProvider()
+        self.job_working_directory = working_directory
+
+    @property
+    def datatypes_registry(self) -> "Registry":
+        return self._datatypes_registry
+
+    def get_hda(self, object_id: int) -> OutputDataset | None:
+        return self._outputs_by_id.get(object_id)
+
+    def new_dataset_source(self, source_dict: dict[str, Any]) -> DatasetSourceEditAttrs:
+        return {
+            "source_uri": source_dict["source_uri"],
+            "transform": source_dict.get("transform"),
+            "requested_transform": source_dict.get("requested_transform"),
+            "extra_files_path": None,
+            "hashes": [],
+        }
+
+    def new_dataset_hash(self, hash_dict: dict[str, Any]) -> DatasetHashEditAttrs:
+        return {
+            "hash_function": hash_dict["hash_function"],
+            "hash_value": hash_dict["hash_value"],
+            "extra_files_path": None,
+        }
+
+    def new_history_dataset(
+        self, extension: str, designation: Any, visible: Any, dbkey: Any, creating_job_id: Any
+    ) -> Any:
+        raise NotImplementedError("Creating datasets needs the model")
+
+    def new_library_dataset(self, library_folder: Any, name: Any, extension: str, dbkey: Any) -> Any:
+        raise NotImplementedError("Creating datasets needs the model")
+
+    def create_hdca(self, name: str, structure: Any) -> Any:
+        raise NotImplementedError("Creating collections needs the model")
+
+    def get_hdca(self, object_id: Any) -> Any:
+        raise NotImplementedError("Populating collections needs the model")
+
+    def get_library_folder(self, destination: dict[str, Any]) -> Any:
+        raise NotImplementedError("Populating library folders needs the model")
+
+    def create_library_folder(self, parent_folder: Any, name: str, description: str) -> Any:
+        raise NotImplementedError("Creating library folders needs the model")
+
+    def add_library_dataset_to_folder(self, library_folder: Any, ld: Any) -> None:
+        raise NotImplementedError("Populating library folders needs the model")
+
+    @property
+    def tag_handler(self) -> Any:
+        raise NotImplementedError("Tagging datasets needs the model")
+
+    @property
+    def user(self) -> None:
+        return None
+
+    @property
+    def sa_session(self) -> None:
+        return None
+
+    @property
+    def permission_provider(self) -> UnusedPermissionProvider:
+        return self._permission_provider
+
+    @property
+    def object_store(self) -> "BaseObjectStore":
+        return self._object_store
+
+    @property
+    def flush_per_n_datasets(self) -> None:
+        return None
+
+    def add_datasets_to_history(self, datasets: list[Any], for_output_dataset: Any = None) -> None:
+        for dataset in datasets:
+            self.export_store.add_dataset(dataset)
+
+    def persist_object(self, obj: Any) -> None:
+        """The datasets are written to the model store when it is finalized."""
+
+    def flush(self) -> None:
+        """There is no database to flush."""
 
 
 class UnsupportedOutputError(Exception):

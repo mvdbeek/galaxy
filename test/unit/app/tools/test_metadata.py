@@ -516,11 +516,26 @@ class TestMetadata(TestCase, tools_support.UsesTools):
             }
         ]
 
+    def test_metadata_without_model_fills_in_uploaded_output(self):
+        self._setup_uploaded_output()
+
+        assert self._compare_metadata_paths() == []
+        assert self._metadata_result("out_file1") == [True, "Metadata has been set successfully"]
+
     @pytest.mark.skipif(sys.version_info < (3, 15), reason="The metadata process imports lazily from Python 3.15")
     @pytest.mark.parametrize("metadata_strategy", ["directory", "extended"])
     def test_metadata_does_not_import_model(self, metadata_strategy):
         self._setup_metadata_output(metadata_strategy, "bam", "1.bam")
 
+        self._assert_metadata_set_without_importing_model()
+
+    @pytest.mark.skipif(sys.version_info < (3, 15), reason="The metadata process imports lazily from Python 3.15")
+    def test_uploaded_output_metadata_does_not_import_model(self):
+        self._setup_uploaded_output()
+
+        self._assert_metadata_set_without_importing_model()
+
+    def _assert_metadata_set_without_importing_model(self):
         result = subprocess.run(
             [sys.executable, "-X", "importtime", "metadata/set.py"],
             cwd=self.job_working_directory,
@@ -1006,6 +1021,33 @@ class TestMetadata(TestCase, tools_support.UsesTools):
         shutil.copy(os.path.join(galaxy_directory(), "test-data", test_data), output_dataset.dataset.get_file_name())
         self.app.model.session.commit()
         self.metadata_command({"out_file1": output_dataset})
+        self._write_job_files()
+
+    def _setup_uploaded_output(self):
+        """Set up a job that lists the file it fetched for its output in its galaxy.json, as a data fetch job does."""
+        self.app.config.metadata_strategy = "extended"
+        source_file_name = os.path.join(galaxy_directory(), "test/functional/tools/for_workflows/cat.xml")
+        self._init_tool_for_path(source_file_name)
+        self.tool.uses_tool_provided_metadata = True
+        self.tool.allows_unnamed_outputs = True
+        output_dataset = self._create_output_dataset(extension="auto")
+        self.app.model.session.commit()
+        self.metadata_command({"out_file1": output_dataset})
+        shutil.copy(os.path.join(galaxy_directory(), "test-data", "1.tabular"), self.tool_working_directory)
+        element = {
+            "name": "1.tabular",
+            "ext": "tabular",
+            "dbkey": "hg19",
+            "info": "uploaded tabular file",
+            "state": "ok",
+            "filename": "1.tabular",
+            "object_id": output_dataset.id,
+            "sources": [{"source_uri": "https://example.org/1.tabular", "transform": [{"action": "to_posix_lines"}]}],
+            "hashes": [{"hash_function": "MD5", "hash_value": "e8c4b3a1f0d2c5b6a7e8f9a0b1c2d3e4"}],
+        }
+        self._write_galaxy_json(
+            json.dumps({"__unnamed_outputs": [{"destination": {"type": "hdas"}, "elements": [element]}]})
+        )
         self._write_job_files()
 
     def _run_in_job_directory(self, args, **environ):

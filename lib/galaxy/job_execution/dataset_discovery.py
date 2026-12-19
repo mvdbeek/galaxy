@@ -579,8 +579,12 @@ class ModelPersistenceContext(metaclass=abc.ABCMeta):
         """Return a hash of a discovered dataset's dataset, as its ``hashes`` hold them."""
 
     @abc.abstractmethod
-    def get_hda(self, object_id) -> "DatasetInstance | None":
-        """Return the history dataset instance created before the job for the discovered file ``object_id``."""
+    def get_hda(self, object_id) -> Any:
+        """Return the history dataset instance created before the job for the discovered file ``object_id``.
+
+        It is a model object, or with :class:`galaxy.metadata.output_datasets.OutputsJobContext` an output
+        of the metadata process that stands in for one, or None.
+        """
 
     def get_implicit_collection_jobs_association_id(self) -> str | None:
         """No-op, no job context."""
