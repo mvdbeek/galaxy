@@ -15,6 +15,7 @@ from typing import (
 
 import galaxy.model
 from galaxy.job_execution.dataset_discovery import (
+    ExportedLibraryFolders,
     get_required_item,
     MetadataSourceProvider,
     ModelPersistenceContext,
@@ -104,8 +105,10 @@ class ModelBackedPersistenceContext(ModelPersistenceContext):
         return sa_session.get(galaxy.model.HistoryDatasetAssociation, object_id)
 
 
-class SessionlessModelPersistenceContext(ModelBackedPersistenceContext):
+class SessionlessModelPersistenceContext(ExportedLibraryFolders, ModelBackedPersistenceContext):
     """A variant of ModelPersistenceContext that persists to an export store instead of database directly."""
+
+    library_folder_class = LibraryFolder
 
     def __init__(
         self,
@@ -162,16 +165,6 @@ class SessionlessModelPersistenceContext(ModelBackedPersistenceContext):
             for dataset, tags in zip(datasets, tag_lists):
                 self.tag_handler.add_tags_from_list(user, dataset, tags, flush=False)
 
-    def add_library_dataset_to_folder(self, library_folder, ld):
-        library_folder.datasets.append(ld)
-        ld.order_id = library_folder.item_count
-        library_folder.item_count += 1
-
-    def get_library_folder(self, destination):
-        folder = LibraryFolder()
-        folder.id = destination.get("library_folder_id")
-        return folder
-
     def get_hdca(self, object_id):
         raise NotImplementedError()
 
@@ -180,16 +173,6 @@ class SessionlessModelPersistenceContext(ModelBackedPersistenceContext):
             collection_type=structure.collection_type_description.collection_type, populated=False
         )
         return galaxy.model.HistoryDatasetCollectionAssociation(name=name, collection=collection)
-
-    def create_library_folder(self, parent_folder: LibraryFolder, name: str, description: str):
-        nested_folder = LibraryFolder(name=name, description=description, order_id=parent_folder.item_count)
-        parent_folder.item_count += 1
-        parent_folder.folders.append(nested_folder)
-        return nested_folder
-
-    def persist_library_folder(self, library_folder: LibraryFolder) -> None:
-        assert self.export_store
-        self.export_store.export_library_folder(library_folder)
 
     def add_datasets_to_history(self, datasets, for_output_dataset=None):
         # Consider copying these datasets to for_output_dataset copied histories

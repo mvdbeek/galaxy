@@ -715,6 +715,37 @@ class UnusedMetadataSourceProvider(MetadataSourceProvider):
         raise NotImplementedError()
 
 
+class ExportedLibraryFolders:
+    """Populate library folders that are written to an export store, which Galaxy imports into existing folders.
+
+    Mixed into the persistence contexts that export, before the :class:`ModelPersistenceContext` they implement.
+    """
+
+    # Called as galaxy.model.LibraryFolder is, with name, description and order_id.
+    library_folder_class: Callable[..., Any]
+    export_store: Any
+
+    def get_library_folder(self, destination: dict[str, Any]) -> Any:
+        folder = self.library_folder_class()
+        folder.id = destination.get("library_folder_id")
+        return folder
+
+    def create_library_folder(self, parent_folder: Any, name: str, description: str) -> Any:
+        nested_folder = self.library_folder_class(name=name, description=description, order_id=parent_folder.item_count)
+        parent_folder.item_count += 1
+        parent_folder.folders.append(nested_folder)
+        return nested_folder
+
+    def add_library_dataset_to_folder(self, library_folder: Any, ld: Any) -> None:
+        library_folder.datasets.append(ld)
+        ld.order_id = library_folder.item_count
+        library_folder.item_count += 1
+
+    def persist_library_folder(self, library_folder: Any) -> None:
+        assert self.export_store
+        self.export_store.export_library_folder(library_folder)
+
+
 def persist_elements_to_folder(
     model_persistence_context: ModelPersistenceContext, elements, library_folder: "LibraryFolder"
 ):
