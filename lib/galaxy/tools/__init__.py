@@ -275,6 +275,7 @@ from galaxy.util.compression_utils import get_fileobj_raw
 from galaxy.util.dictifiable import UsesDictVisibleKeys
 from galaxy.util.expressions import ExpressionContext
 from galaxy.util.job_output_paths import (
+    check_job_io_name_length,
     safe_path_from_directory,
 )
 from galaxy.util.json import (
@@ -1256,7 +1257,7 @@ class JobContext(BaseJobContext):
         return hdca
 
     def add_output_dataset_association(self, name, dataset):
-        Job._check_name_length(name)
+        check_job_io_name_length(name)
         assoc = JobToOutputDatasetAssociation(name, dataset)
         assoc.job = self.job
         self.sa_session.add(assoc)

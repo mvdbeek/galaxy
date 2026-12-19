@@ -112,7 +112,6 @@ from galaxy.metadata import (
 from galaxy.model import (
     Dataset,
     Job,
-    JobOutputNameTooLongError,
     LibraryDatasetDatasetAssociation,
     store,
     Task,
@@ -166,6 +165,7 @@ from galaxy.util.bunch import Bunch
 from galaxy.util.expressions import ExpressionContext
 from galaxy.util.job_output_paths import (
     ensure_job_path_in_job_directory,
+    JobOutputNameTooLongError,
     OutputCollectionSecurityError,
 )
 from galaxy.util.path import external_chown

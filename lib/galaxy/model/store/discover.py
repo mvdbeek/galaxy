@@ -29,7 +29,6 @@ from galaxy.exceptions import RequestParameterInvalidException
 from galaxy.model import (
     _get_datatypes_registry,
     Dataset,
-    JobOutputNameTooLongError,
     LibraryFolder,
 )
 from galaxy.model.dataset_collections.builder import BoundCollectionBuilder
@@ -46,6 +45,7 @@ from galaxy.util.hash_util import HASH_NAME_MAP
 from galaxy.util.job_output_paths import (
     ensure_path_in_directory,
     ExternalOutputPathNotAllowedError,
+    JobOutputNameTooLongError,
     safe_path_from_directory,
 )
 

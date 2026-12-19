@@ -20,8 +20,6 @@ from galaxy.model import (
     DatasetInstance,
     HistoryDatasetAssociation,
     HistoryDatasetCollectionAssociation,
-    JOB_IO_NAME_MAX_LENGTH,
-    JobOutputNameTooLongError,
 )
 from galaxy.model.dataset_collections import builder
 from galaxy.model.dataset_collections.structure import UninitializedTree
@@ -55,7 +53,9 @@ from galaxy.tool_util.parser.output_objects import (
 )
 from galaxy.tool_util.provided_metadata import BaseToolProvidedMetadata
 from galaxy.util.job_output_paths import (
+    check_job_io_name_length,
     ensure_path_in_directory,
+    JobOutputNameTooLongError,
     OutputCollectionSecurityError,
     safe_path_from_directory,
     UntrustedToolProvidedMetadataError,
@@ -403,11 +403,7 @@ class SessionlessJobContext(SessionlessModelPersistenceContext, BaseJobContext):
             self.export_store.collection_datasets.add(collection_dataset.id)
 
     def add_output_dataset_association(self, name, dataset_instance):
-        if name and len(name) > JOB_IO_NAME_MAX_LENGTH:
-            raise JobOutputNameTooLongError(
-                f"Tool produced an output name that exceeds the {JOB_IO_NAME_MAX_LENGTH} character name length limit "
-                f"(got {len(name)} characters), tool is likely broken"
-            )
+        check_job_io_name_length(name)
         assert self.export_store
         self.export_store.add_job_output_dataset_associations(self.get_job_id(), name, dataset_instance)
 

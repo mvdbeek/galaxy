@@ -1,4 +1,4 @@
-"""Checks that the files a job's outputs are collected from stay where the job may write.
+"""Checks that the files a job's outputs are collected from stay where the job may write, and on their names.
 
 They live outside :mod:`galaxy.model` so the metadata process can apply them without
 importing the model.
@@ -11,6 +11,22 @@ from galaxy.util import (
     in_directory,
     StrPath,
 )
+
+# The length of the name columns of the associations between a job and its inputs and outputs.
+JOB_IO_NAME_MAX_LENGTH = 255
+
+
+class JobOutputNameTooLongError(ValueError):
+    pass
+
+
+def check_job_io_name_length(name: str) -> None:
+    """Raise :class:`JobOutputNameTooLongError` if ``name`` is too long for the name of a job input or output."""
+    if name and len(name) > JOB_IO_NAME_MAX_LENGTH:
+        raise JobOutputNameTooLongError(
+            f"Tool produced an output name that exceeds the {JOB_IO_NAME_MAX_LENGTH} character name length limit "
+            f"(got {len(name)} characters), tool is likely broken"
+        )
 
 
 class OutputCollectionSecurityError(ValueError):

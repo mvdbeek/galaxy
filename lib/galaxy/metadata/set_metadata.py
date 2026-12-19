@@ -73,7 +73,6 @@ from galaxy.model import (
     DatasetInstance,
     HistoryDatasetAssociation,
     Job,
-    JobOutputNameTooLongError,
     store,
 )
 from galaxy.model.store import SessionlessContext
@@ -115,6 +114,7 @@ from galaxy.util.expressions import ExpressionContext
 from galaxy.util.job_output_paths import (
     ensure_job_path_in_job_directory,
     ensure_path_in_directory,
+    JobOutputNameTooLongError,
     OutputCollectionSecurityError,
 )
 from galaxy.util.model_store_directory import (
