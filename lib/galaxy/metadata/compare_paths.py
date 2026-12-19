@@ -7,7 +7,9 @@ environment, to check that both paths give Galaxy the same results.
 
 The results are compared as Galaxy reads them. The model stores of extended metadata are read
 through the ``...EditAttrs`` types the model store import validates them with, so attributes
-Galaxy does not import are left out. Metadata files are compared by their content.
+Galaxy does not import are left out. Metadata files are compared by their content, and so are
+the files of the datasets the job created. Those get new uuids and temporary ids on each path,
+which are compared by the order they first appear in.
 
 The job directory and the files of the outputs, which datatypes may rewrite when they set
 metadata and which extended metadata stores in the object store, are copied before setting
@@ -161,8 +163,45 @@ def read_results(job_directory: Path) -> Results:
 def compare_results(with_model: Results, without_model: Results) -> list[dict[str, Any]]:
     """Return the values that setting metadata with and without the model wrote differently, by where they are."""
     differences: list[dict[str, Any]] = []
-    _compare(with_model, without_model, "", differences)
+    _compare(_with_numbered_new_ids(with_model), _with_numbered_new_ids(without_model), "", differences)
     return differences
+
+
+# The keys of the identifiers that are new on each path: the temporary ids of new objects, and the
+# uuids of new datasets.
+NEW_ID_KEYS = ("encoded_id", "uuid", "dataset_uuid")
+
+
+def _with_numbered_new_ids(results: Results) -> Results:
+    """Return ``results`` with the identifiers new objects got replaced by the order they first appear in."""
+    numbers: dict[str, str] = {}
+
+    def collect(value: Any, new_object: bool) -> None:
+        if isinstance(value, dict):
+            new_object = new_object or "id" not in value
+            for key in sorted(value):
+                item = value[key]
+                if new_object and key in NEW_ID_KEYS and isinstance(item, str):
+                    numbers.setdefault(item, f"new-{len(numbers) + 1}")
+                collect(item, new_object)
+        elif isinstance(value, list):
+            for item in value:
+                collect(item, new_object)
+
+    def replace(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {key: replace(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [replace(item) for item in value]
+        if isinstance(value, str):
+            return numbers.get(value, value)
+        return value
+
+    for name in sorted(results):
+        if name.startswith("outputs_populated/"):
+            collect(results[name], False)
+    with_numbered_ids: Results = replace(results)
+    return with_numbered_ids
 
 
 def _compare(with_model: Any, without_model: Any, name: str, differences: list[dict[str, Any]]) -> None:
@@ -195,12 +234,27 @@ def _metadata_temp_file_content(value: Any) -> Any:
 
 def _edited_attrs(filename: str, object_attrs: dict[str, Any]) -> Any:
     if "id" not in object_attrs:
+        if filename == ATTRS_FILENAME_DATASETS and "dataset" in object_attrs:
+            return _new_dataset_attrs(object_attrs)
         return object_attrs
     edited = EDIT_ATTRS_ADAPTERS[filename].validate_python(object_attrs)
     if filename == ATTRS_FILENAME_DATASETS and "metadata" in edited and "dataset" in edited:
         dataset = OutputDatasetFile(edited["dataset"])
         edited["metadata"] = _with_metadata_file_contents(edited["metadata"], dataset)
     return edited
+
+
+def _new_dataset_attrs(object_attrs: dict[str, Any]) -> dict[str, Any]:
+    """Return the attributes of a dataset the job created, with the content of its file and metadata files."""
+    dataset = OutputDatasetFile(object_attrs["dataset"])
+    object_store = dataset.object_store
+    assert object_store is not None
+    content = _content(object_store.get_filename(dataset, sync_cache=False)) if object_store.exists(dataset) else None
+    return {
+        **object_attrs,
+        "metadata": _with_metadata_file_contents(object_attrs.get("metadata"), dataset),
+        "dataset": {**object_attrs["dataset"], "content": content},
+    }
 
 
 def _with_metadata_file_contents(value: Any, dataset: DatasetFiles) -> Any:

@@ -63,6 +63,7 @@ from galaxy.job_execution.output_files import (
 )
 from galaxy.metadata import job_metadata_directory
 from galaxy.metadata.output_datasets import (
+    load_input_datasets,
     load_output_datasets,
     OutputDataset,
     OutputJob,
@@ -919,8 +920,7 @@ class JobOutputs:
                     raise Exception(f"Setting metadata of output {output_name} failed: {message}")
         if self.export_store:
             self.export_store.push_metadata_files()
-            # set_metadata_portable exports the job when discovery failed, so that Galaxy fails it.
-            self.export_store.finalize(export_job=discovery_failed)
+            self.export_store.finalize(discovery_failed=discovery_failed)
         else:
             # The model path rewrites the job's galaxy.json after setting metadata on the datasets it provides.
             context.tool_provided_metadata.rewrite()
@@ -937,9 +937,12 @@ def load_job_outputs(tool_job_working_directory: Path) -> JobOutputs:
     metadata_params = get_metadata_params(tool_job_working_directory)
     outputs = metadata_params["outputs"]
     tool_provided_metadata = load_tool_provided_metadata(tool_job_working_directory, metadata_params)
+    may_create_datasets = False
     if extended_metadata_collection:
         # With extended metadata the metadata process discovers outputs, in directory mode Galaxy does.
-        _ensure_nothing_to_discover(tool_job_working_directory, metadata_params, tool_provided_metadata)
+        may_create_datasets = _ensure_supported_discovery(
+            tool_job_working_directory, metadata_params, tool_provided_metadata
+        )
     elif tool_provided_metadata.get_unnamed_outputs() or any(
         True for _ in tool_provided_metadata.get_new_datasets_for_metadata_collection()
     ):
@@ -973,6 +976,9 @@ def load_job_outputs(tool_job_working_directory: Path) -> JobOutputs:
 
     for output_name, dataset in output_datasets.items():
         _ensure_supported_output(output_name, outputs[output_name], dataset, tool_provided_metadata)
+        if may_create_datasets and dataset.dataset.store_by != "uuid":
+            # Without the model, the datasets it creates have no id to store them by.
+            raise UnsupportedOutputError(f"The object store of output {output_name} does not store datasets by uuid")
     jobs_attrs = exported.read(ATTRS_FILENAME_JOBS)
     if len(jobs_attrs) != 1:
         raise UnsupportedOutputError(f"Expected the attributes of one job, found {len(jobs_attrs)}")
@@ -984,6 +990,7 @@ def load_job_outputs(tool_job_working_directory: Path) -> JobOutputs:
         metadata_params,
         tool_provided_metadata,
         output_datasets,
+        load_input_datasets(datasets_attrs, job, datatypes_registry),
         job,
         export_store,
         object_store,
@@ -994,16 +1001,16 @@ def load_job_outputs(tool_job_working_directory: Path) -> JobOutputs:
     return JobOutputs(context, output_datasets, job, export_store, job_context)
 
 
-def _ensure_nothing_to_discover(
+def _ensure_supported_discovery(
     tool_job_working_directory: Path, metadata_params: dict[str, Any], tool_provided_metadata: BaseToolProvidedMetadata
-) -> None:
-    """Raise :class:`UnsupportedOutputError` if the job may have written outputs to discover.
+) -> bool:
+    """Raise :class:`UnsupportedOutputError` if discovering the outputs of the job needs the model.
 
-    Discovered outputs become new datasets and collection elements, which needs the model.
-    The datasets a job lists in its galaxy.json for outputs Galaxy created before the job,
-    as a data fetch job does, are filled in without it.
+    Return whether the job may create datasets: for the files its outputs discover, or that it lists
+    in its galaxy.json without an output to fill in. The datasets it lists for outputs Galaxy created
+    before the job, as a data fetch job does, are filled in.
     """
-    _ensure_unnamed_outputs_were_created(metadata_params, tool_provided_metadata)
+    may_create_datasets = _ensure_supported_unnamed_outputs(metadata_params, tool_provided_metadata)
     tool_dict = metadata_params["tool"]
     working_directory = tool_job_working_directory / "working"
     for output_name in metadata_params["outputs"]:
@@ -1014,7 +1021,7 @@ def _ensure_nothing_to_discover(
         else:
             discover_datasets = output_def.get("discover_datasets") or []
             if not all(_is_default_dataset_collector(description) for description in discover_datasets):
-                raise UnsupportedOutputError(f"Output {output_name} discovers datasets")
+                may_create_datasets = True
             # The outputs of legacy tools discover by the default pattern.
             discovers_by_default_pattern = bool(discover_datasets)
         if (
@@ -1023,20 +1030,24 @@ def _ensure_nothing_to_discover(
             and any(name.startswith("primary_") for name in os.listdir(working_directory))
         ):
             # The default pattern matches primary_<id>_<designation>_... in the working directory.
-            raise UnsupportedOutputError(f"Output {output_name} may discover datasets in the working directory")
+            may_create_datasets = True
     for collection_name in metadata_params["output_collections"]:
         collection_def = tool_dict["output_collections"].get(collection_name)
         if collection_def and collection_def["structure"].get("discover_datasets"):
             raise UnsupportedOutputError(f"Output collection {collection_name} discovers its elements")
+    return may_create_datasets
 
 
-def _ensure_unnamed_outputs_were_created(
+def _ensure_supported_unnamed_outputs(
     metadata_params: dict[str, Any], tool_provided_metadata: BaseToolProvidedMetadata
-) -> None:
-    """Raise :class:`UnsupportedOutputError` unless the datasets in the job's galaxy.json are outputs of the job."""
+) -> bool:
+    """Raise :class:`UnsupportedOutputError` if creating the datasets in the job's galaxy.json needs the model.
+
+    Return whether it lists datasets that are not outputs of the job.
+    """
     unnamed_outputs = tool_provided_metadata.get_unnamed_outputs()
     if not unnamed_outputs:
-        return
+        return False
     if not metadata_params.get("allows_unnamed_outputs", True):
         # set_metadata_portable fails the job with a job message.
         raise UnsupportedOutputError("The tool may not provide outputs it does not declare")
@@ -1045,18 +1056,23 @@ def _ensure_unnamed_outputs_were_created(
         for output in metadata_params["outputs"].values()
         if output.get("model_class", "HistoryDatasetAssociation") == "HistoryDatasetAssociation"
     }
+    creates_datasets = False
     for unnamed_output in unnamed_outputs:
         if unnamed_output.get("destination", {}).get("type") != "hdas":
             raise UnsupportedOutputError("The job provided datasets for a collection or a library")
         for element in unnamed_output.get("elements", []):
             if "elements" in element:
                 raise UnsupportedOutputError("The job provided nested datasets")
-            if element.get("object_id") not in output_ids:
-                raise UnsupportedOutputError("The job provided datasets that are not among its outputs")
+            object_id = element.get("object_id")
+            if object_id is None:
+                creates_datasets = True
+            elif object_id not in output_ids:
+                raise UnsupportedOutputError("The job provided datasets for objects that are not among its outputs")
             if element.get("tags"):
                 raise UnsupportedOutputError("The job provided tags for a dataset")
             if element.get("link_data_only"):
                 raise UnsupportedOutputError("The job provided a dataset to link to")
+    return creates_datasets
 
 
 def _is_default_dataset_collector(description: dict[str, Any]) -> bool:

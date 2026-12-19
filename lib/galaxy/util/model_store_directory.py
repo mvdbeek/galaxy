@@ -13,6 +13,10 @@ nothing to define, so code that writes them does not have to import pydantic.
 
 import json
 import os
+from collections.abc import (
+    Callable,
+    Mapping,
+)
 from typing import (
     Any,
     Literal,
@@ -80,6 +84,22 @@ class ModelStoreDirectory:
 
     def write_export_attrs(self) -> None:
         self.write(ATTRS_FILENAME_EXPORT, {"galaxy_export_version": GALAXY_EXPORT_VERSION})
+
+
+def job_output_associations_attrs(
+    job_output_dataset_associations: Mapping[Any, Mapping[str, Any]], exported_key: Callable[[Any], str | int]
+) -> list[dict[str, Any]]:
+    """Return the attributes that associate the datasets a job created while it ran with the job, by output name.
+
+    ``exported_key`` gives the key a dataset is exported with.
+    """
+    jobs_attrs = []
+    for job_id, associations in job_output_dataset_associations.items():
+        output_dataset_mapping: dict[str, list[str | int]] = {}
+        for name, dataset in associations.items():
+            output_dataset_mapping.setdefault(name, []).append(exported_key(dataset))
+        jobs_attrs.append({"id": job_id, "output_dataset_mapping": output_dataset_mapping})
+    return jobs_attrs
 
 
 class DatasetHashEditAttrs(TypedDict):

@@ -64,6 +64,21 @@ SET_METADATA_WITHOUT_MODEL = [
         "log.setLevel(logging.DEBUG); sys.exit(0 if set_metadata_without_model() else 1)"
     ),
 ]
+# Appends to the files of the datasets that are discovered without the model.
+SET_METADATA_WITH_WRONG_DISCOVERED_FILE = [
+    sys.executable,
+    "-c",
+    (
+        "import galaxy.job_execution.set_metadata as entry_point; "
+        "from galaxy.metadata.output_datasets import OutputsJobContext; "
+        "finalize_storage = OutputsJobContext.finalize_storage\n"
+        "def finalize_and_append(self, primary_data, **kwds):\n"
+        "    finalize_storage(self, primary_data=primary_data, **kwds)\n"
+        "    open(primary_data.get_file_name(), 'a').write('appended')\n"
+        "OutputsJobContext.finalize_storage = finalize_and_append\n"
+        "entry_point.set_metadata()"
+    ),
+]
 SET_METADATA_WITH_WRONG_FILE_SIZE = [
     sys.executable,
     "-c",
@@ -518,6 +533,22 @@ class TestMetadata(TestCase, tools_support.UsesTools):
             }
         ]
 
+    def test_metadata_without_model_discovers_datasets(self):
+        self._setup_discovered_outputs()
+
+        assert self._compare_metadata_paths() == []
+        assert self._metadata_result("sample") == [True, "Metadata has been set successfully"]
+
+    def test_metadata_paths_comparison_reports_discovered_file_differences(self):
+        self._setup_discovered_outputs()
+
+        differences = self._compare_metadata_paths(SET_METADATA_WITH_WRONG_DISCOVERED_FILE)
+        # The first file the output discovers is moved to the output, the others become new datasets.
+        assert {difference["name"] for difference in differences} >= {
+            "outputs_populated/datasets_attrs.txt[0]/dataset/content",
+            "outputs_populated/datasets_attrs.txt[1]/dataset/content",
+        }
+
     def test_metadata_without_model_fills_in_uploaded_output(self):
         self._setup_uploaded_output()
 
@@ -532,12 +563,18 @@ class TestMetadata(TestCase, tools_support.UsesTools):
         self._assert_metadata_set_without_importing_model()
 
     @pytest.mark.skipif(sys.version_info < (3, 15), reason="The metadata process imports lazily from Python 3.15")
+    def test_discovered_datasets_metadata_does_not_import_model(self):
+        self._setup_discovered_outputs()
+
+        self._assert_metadata_set_without_importing_model("sample")
+
+    @pytest.mark.skipif(sys.version_info < (3, 15), reason="The metadata process imports lazily from Python 3.15")
     def test_uploaded_output_metadata_does_not_import_model(self):
         self._setup_uploaded_output()
 
         self._assert_metadata_set_without_importing_model()
 
-    def _assert_metadata_set_without_importing_model(self):
+    def _assert_metadata_set_without_importing_model(self, output_name="out_file1"):
         result = subprocess.run(
             [sys.executable, "-X", "importtime", "metadata/set.py"],
             cwd=self.job_working_directory,
@@ -551,7 +588,7 @@ class TestMetadata(TestCase, tools_support.UsesTools):
         }
         assert "sqlalchemy" not in imported
         assert "galaxy.model" not in imported
-        assert self._metadata_result("out_file1") == [True, "Metadata has been set successfully"]
+        assert self._metadata_result(output_name) == [True, "Metadata has been set successfully"]
 
     @pytest.mark.parametrize(
         "filename,remote_metadata_directory",
@@ -1023,6 +1060,20 @@ class TestMetadata(TestCase, tools_support.UsesTools):
         shutil.copy(os.path.join(galaxy_directory(), "test-data", test_data), output_dataset.dataset.get_file_name())
         self.app.model.session.commit()
         self.metadata_command({"out_file1": output_dataset})
+        self._write_job_files()
+
+    def _setup_discovered_outputs(self):
+        """Set up a job whose output discovers the files it wrote, the first of which becomes the output."""
+        self.app.config.metadata_strategy = "extended"
+        source_file_name = os.path.join(galaxy_directory(), "test/functional/tools/multi_output_assign_primary.xml")
+        self._init_tool_for_path(source_file_name)
+        other = self._create_output_dataset(extension="txt")
+        sample = self._create_output_dataset(extension="tabular")
+        self.app.model.session.commit()
+        self.metadata_command({"other": other, "sample": sample})
+        self._write_output_dataset_contents(other, "other\n")
+        for designation, contents in (("sample1", "1\t2\n"), ("sample2", "2\t3\n3\t4\n"), ("sample3", "3\n")):
+            self._write_work_dir_file(f"{designation}.report.tsv", contents)
         self._write_job_files()
 
     def _setup_uploaded_output(self):

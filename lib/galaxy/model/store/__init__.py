@@ -136,6 +136,7 @@ from galaxy.util.model_store_directory import (
     DatasetInstanceEditAttrs,
     GALAXY_EXPORT_VERSION as GALAXY_EXPORT_VERSION,
     JOB_EDIT_ATTRIBUTES,
+    job_output_associations_attrs,
     JobEditAttrs,
     ModelStoreDirectory,
     TRACEBACK,
@@ -2725,14 +2726,7 @@ class DirectoryModelExportStore(ModelExportStore):
         directory.write(ATTRS_FILENAME_COLLECTIONS, serialize(self.included_collections.values()))
         directory.write(ATTRS_FILENAME_CONVERSIONS, serialize(self.dataset_implicit_conversions.values()))
 
-        jobs_attrs = []
-        for job_id, job_output_dataset_associations in self.job_output_dataset_associations.items():
-            output_dataset_mapping: dict[str, list[str | int]] = {}
-            for name, dataset in job_output_dataset_associations.items():
-                if name not in output_dataset_mapping:
-                    output_dataset_mapping[name] = []
-                output_dataset_mapping[name].append(self.exported_key(dataset))
-            jobs_attrs.append({"id": job_id, "output_dataset_mapping": output_dataset_mapping})
+        jobs_attrs = job_output_associations_attrs(self.job_output_dataset_associations, self.exported_key)
 
         if self.serialize_jobs:
             #

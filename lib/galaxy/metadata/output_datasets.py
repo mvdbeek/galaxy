@@ -25,6 +25,7 @@ from typing import (
     TYPE_CHECKING,
     TypeVar,
 )
+from uuid import uuid4
 
 from galaxy.datatypes.dataset_instance import UsesDatasetAndDatatype
 from galaxy.datatypes.metadata import (
@@ -43,6 +44,7 @@ from galaxy.schema.states import (
 from galaxy.tool_util.job_streams import JobStreams
 from galaxy.tool_util.output_checker import AnyJobMessage
 from galaxy.tool_util.provided_metadata import BaseToolProvidedMetadata
+from galaxy.util import listify
 from galaxy.util.model_store_directory import (
     ATTRS_FILENAME_COLLECTIONS,
     ATTRS_FILENAME_CONVERSIONS,
@@ -54,6 +56,7 @@ from galaxy.util.model_store_directory import (
     ATTRS_FILENAME_LIBRARIES,
     ATTRS_FILENAME_LIBRARY_FOLDERS,
     DatasetEditAttrs,
+    job_output_associations_attrs,
     ModelStoreDirectory,
 )
 from galaxy.util.model_store_serialization import (
@@ -184,8 +187,8 @@ class OutputDatasetFile(DatasetFiles):
     # Like galaxy.model.Dataset, all datasets of the process are in one object store.
     object_store: ClassVar["BaseObjectStore | None"] = None
 
-    # The attributes Galaxy imports, DatasetEditAttrs.
-    id = ExportedAttribute[int]()
+    # The attributes Galaxy imports, DatasetEditAttrs. A new dataset has no id.
+    id = ExportedAttribute[int | None](None)
     state = ExportedAttribute[str | None](DatasetState.NEW)
     external_filename = ExportedAttribute[str | None](None)
     file_size = ExportedAttribute[Decimal | None](None)
@@ -220,7 +223,8 @@ class OutputDataset(UsesDatasetAndDatatype):
     history = None
     copied_from_history_dataset_association = None
 
-    id = ExportedAttribute[int]()
+    # A new dataset has no id.
+    id = ExportedAttribute[int | None](None)
     name = ExportedAttribute[str | None]()
     extension = ExportedAttribute[str]()
     info = ExportedAttribute[str | None]()
@@ -252,6 +256,27 @@ class OutputDataset(UsesDatasetAndDatatype):
             if uuid_attribute in dataset_attrs:
                 self.dataset.uuid = dataset_attrs[uuid_attribute]
         self._state: str | None = None
+
+    @classmethod
+    def new(
+        cls, datatypes_registry: "Registry", extension: str, designation: str | None, visible: bool, dbkey: Any
+    ) -> Self:
+        """Return a new history dataset with a new dataset, as ``HistoryDatasetAssociation`` creates one."""
+        return cls(
+            {
+                "name": "Unnamed dataset",
+                "extension": extension,
+                "designation": designation,
+                "visible": visible,
+                "info": None,
+                "blurb": None,
+                "peek": None,
+                # Only set if given, so that the metadata of an input copied to it is kept.
+                "metadata": {"dbkey": listify(dbkey)} if dbkey else {},
+                "dataset": {"state": DatasetState.NEW, "uuid": str(uuid4())},
+            },
+            datatypes_registry,
+        )
 
     @property
     def datatypes_registry(self) -> "Registry":
@@ -301,7 +326,8 @@ class OutputJob(JobStreams):
     job_stderr = ExportedAttribute[str | None](None)
     job_messages = ExportedAttribute[list[AnyJobMessage] | None](None)
     object_store_id = ExportedAttribute[str | None](None)
-    # The ids of the job's outputs, by output name.
+    # The ids of the job's inputs and outputs, by input and output name.
+    input_dataset_mapping = ExportedAttribute[dict[str, list[int]]]()
     output_dataset_mapping = ExportedAttribute[dict[str, list[int]]]()
     # Galaxy does not export them, so its import leaves them unset.
     object_store_id_overrides: dict[str, str | None] | None = None
@@ -314,9 +340,25 @@ class OutputJob(JobStreams):
     ) -> None:
         self._attrs = _with_imported_job_io(job_attrs, datasets_attrs, collections_attrs)
 
-    def serialize(self) -> dict[str, Any]:
-        """Return the attributes of the job, as ``Job.serialize`` exports them with the job's inputs and outputs."""
-        return dict(self._attrs)
+    def serialize(self, include_job_data: bool = True) -> dict[str, Any]:
+        """Return the attributes of the job, as ``DirectoryModelExportStore.export_jobs`` exports them.
+
+        With ``include_job_data``, with the job's inputs and outputs.
+        """
+        if include_job_data:
+            return dict(self._attrs)
+        return {key: value for key, value in self._attrs.items() if key not in JOB_DATA_KEYS}
+
+
+# The attributes export_jobs adds to those of a job for its inputs and outputs.
+JOB_DATA_KEYS = (
+    "input_dataset_mapping",
+    "input_dataset_collection_mapping",
+    "input_dataset_collection_element_mapping",
+    "output_dataset_mapping",
+    "output_dataset_collection_mapping",
+    "implicit_output_dataset_collection_mapping",
+)
 
 
 def _with_imported_job_io(
@@ -381,9 +423,13 @@ class OutputsExportStore:
         self.directory = ModelStoreDirectory(export_directory)
         self.job = job
         self.included_datasets: dict[int, OutputDataset] = {}
+        self.job_output_dataset_associations: dict[Any, dict[str, OutputDataset]] = {}
 
     def add_dataset(self, dataset: OutputDataset) -> None:
         self.included_datasets[id(dataset)] = dataset
+
+    def add_job_output_dataset_associations(self, job_id: Any, name: str, dataset_instance: OutputDataset) -> None:
+        self.job_output_dataset_associations.setdefault(job_id, {})[name] = dataset_instance
 
     def push_metadata_files(self) -> None:
         for dataset in self.included_datasets.values():
@@ -392,17 +438,26 @@ class OutputsExportStore:
                     # The file is already at its object store path.
                     metadata_element.update_from_file(None)
 
-    def finalize(self, export_job: bool = False) -> None:
-        """Write the model store, with the job if it created one of the datasets or ``export_job`` is set."""
+    def finalize(self, discovery_failed: bool = False) -> None:
+        """Write the model store, with the job if it created one of the datasets.
+
+        If ``discovery_failed``, write only the job, so that Galaxy fails it, as ``set_metadata_portable`` does.
+        """
         id_encoder, serialization_options = self.id_encoder, self.serialization_options
         datasets_attrs = [
             dataset.serialize(id_encoder, serialization_options) for dataset in self.included_datasets.values()
         ]
+        jobs_attrs = job_output_associations_attrs(
+            self.job_output_dataset_associations,
+            lambda dataset: serialization_options.get_identifier(id_encoder, dataset),
+        )
         # Like DirectoryModelExportStore, export the job if it created one of the datasets.
         output_ids = {output_id for output_ids in self.job.output_dataset_mapping.values() for output_id in output_ids}
-        if not export_job:
-            export_job = any(attrs["id"] in output_ids for attrs in datasets_attrs)
-        jobs_attrs = [self.job.serialize()] if export_job else []
+        if any(attrs.get("id") in output_ids for attrs in datasets_attrs):
+            jobs_attrs.append(self.job.serialize())
+        if discovery_failed:
+            # set_metadata_portable then exports the job again, which replaces the jobs written before.
+            jobs_attrs = [self.job.serialize(include_job_data=False)]
         # The files DirectoryModelExportStore writes for the outputs of a job.
         files: dict[str, list[dict[str, Any]]] = {
             ATTRS_FILENAME_DATASETS: datasets_attrs,
@@ -424,8 +479,9 @@ class OutputsJobContext(MetadataProcessJobContext, BaseJobContext):
     """The job context the metadata process discovers outputs with, without the model.
 
     It fills in the outputs Galaxy created before the job for the datasets the job lists in
-    its galaxy.json, as a data fetch job does. It creates no datasets or collections:
-    :func:`galaxy.metadata.set_metadata.load_job_outputs` leaves jobs that need that to the model.
+    its galaxy.json, as a data fetch job does, and creates history datasets for the files the
+    job wrote for its outputs to discover. :func:`galaxy.metadata.set_metadata.load_job_outputs`
+    leaves jobs that need more to the model.
     """
 
     export_store: "OutputsExportStore"
@@ -435,6 +491,7 @@ class OutputsJobContext(MetadataProcessJobContext, BaseJobContext):
         metadata_params: dict[str, Any],
         tool_provided_metadata: BaseToolProvidedMetadata,
         outputs: dict[str, OutputDataset],
+        inputs: dict[str, OutputDataset],
         job: OutputJob,
         export_store: "OutputsExportStore",
         object_store: "BaseObjectStore",
@@ -446,6 +503,7 @@ class OutputsJobContext(MetadataProcessJobContext, BaseJobContext):
             metadata_params, tool_provided_metadata, final_job_state, metadata_params.get("max_discovered_files"), job
         )
         self._outputs_by_id = {output.id: output for output in outputs.values()}
+        self._inputs = inputs
         self._datatypes_registry = datatypes_registry
         self.export_store = export_store
         self._object_store = object_store
@@ -455,6 +513,10 @@ class OutputsJobContext(MetadataProcessJobContext, BaseJobContext):
     @property
     def datatypes_registry(self) -> "Registry":
         return self._datatypes_registry
+
+    @property
+    def input_datasets(self) -> dict[str, Any]:
+        return dict(self._inputs)
 
     def get_hda(self, object_id: int) -> OutputDataset | None:
         return self._outputs_by_id.get(object_id)
@@ -470,7 +532,7 @@ class OutputsJobContext(MetadataProcessJobContext, BaseJobContext):
     def new_history_dataset(
         self, extension: str, designation: Any, visible: Any, dbkey: Any, creating_job_id: Any
     ) -> Any:
-        raise NotImplementedError("Creating datasets needs the model")
+        return OutputDataset.new(self.datatypes_registry, extension, designation, visible, dbkey)
 
     def new_library_dataset(self, library_folder: Any, name: Any, extension: str, dbkey: Any) -> Any:
         raise NotImplementedError("Creating datasets needs the model")
@@ -554,6 +616,23 @@ def load_output_datasets(
             raise UnsupportedOutputError(f"Output {output_name} has metadata files")
         output_datasets[output_name] = OutputDataset(dataset_attrs, datatypes_registry)
     return output_datasets
+
+
+def load_input_datasets(
+    datasets_attrs: list[dict[str, Any]], job: OutputJob, datatypes_registry: "Registry"
+) -> dict[str, OutputDataset]:
+    """Return the history datasets that are inputs of the job, by the first input name they are associated with."""
+    attrs_by_id = {
+        attrs["id"]: attrs
+        for attrs in datasets_attrs
+        if attrs.get("model_class") == "HistoryDatasetAssociation" and "id" in attrs and "dataset" in attrs
+    }
+    inputs: dict[str, OutputDataset] = {}
+    for input_name, ids in job.input_dataset_mapping.items():
+        for input_id in ids:
+            if input_id in attrs_by_id:
+                inputs.setdefault(input_name, OutputDataset(attrs_by_id[input_id], datatypes_registry))
+    return inputs
 
 
 def _has_metadata_file(value: Any) -> bool:

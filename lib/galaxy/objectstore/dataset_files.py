@@ -37,7 +37,8 @@ class DatasetFiles:
     """
 
     object_store: ClassVar["BaseObjectStore | None"]
-    id: int
+    # A new dataset has no id until Galaxy imports it.
+    id: int | None
     uuid: UUID | str | None
     state: str | None
     purged: bool | None
