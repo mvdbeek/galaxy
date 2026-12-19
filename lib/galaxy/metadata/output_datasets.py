@@ -50,6 +50,8 @@ from galaxy.util.model_store_directory import (
     ATTRS_FILENAME_LIBRARIES,
     ATTRS_FILENAME_LIBRARY_FOLDERS,
     DatasetEditAttrs,
+    DatasetHashEditAttrs,
+    DatasetSourceEditAttrs,
     ModelStoreDirectory,
 )
 
@@ -111,8 +113,8 @@ class OutputDatasetFile(DatasetFiles):
     total_size = ExportedAttribute[Decimal | int | None](None)
     created_from_basename = ExportedAttribute[str | None](None)
     uuid = ExportedAttribute[str | None](None)
-    hashes = ExportedAttribute[list[dict[str, Any]]]([])
-    sources = ExportedAttribute[list[dict[str, Any]]]([])
+    hashes = ExportedAttribute[list[DatasetHashEditAttrs]]([])
+    sources = ExportedAttribute[list[DatasetSourceEditAttrs]]([])
 
     def __init__(self, dataset_attrs: dict[str, Any]) -> None:
         # Galaxy exports more, which it does not import.

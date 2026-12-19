@@ -16,6 +16,7 @@ import os
 from typing import (
     Any,
     Literal,
+    NotRequired,
     Required,
 )
 
@@ -81,6 +82,30 @@ class ModelStoreDirectory:
         self.write(ATTRS_FILENAME_EXPORT, {"galaxy_export_version": GALAXY_EXPORT_VERSION})
 
 
+class DatasetHashEditAttrs(TypedDict):
+    """A hash of the dataset of a dataset instance a job edits, as Galaxy attaches it to the dataset."""
+
+    hash_function: str
+    hash_value: str
+    extra_files_path: str | None
+
+
+class DatasetSourceHashEditAttrs(TypedDict):
+    hash_function: str
+    hash_value: str
+
+
+class DatasetSourceEditAttrs(TypedDict):
+    """A source of the dataset of a dataset instance a job edits, as Galaxy attaches it to the dataset."""
+
+    source_uri: str
+    transform: list[dict[str, Any]] | None
+    # Galaxy treats the transform of a source without it as the requested transform of a deferred dataset.
+    requested_transform: NotRequired[list[dict[str, Any]] | None]
+    extra_files_path: str | None
+    hashes: list[DatasetSourceHashEditAttrs]
+
+
 class DatasetEditAttrs(TypedDict, total=False):
     """The attributes of the dataset of a dataset instance a job edits."""
 
@@ -94,8 +119,8 @@ class DatasetEditAttrs(TypedDict, total=False):
     created_from_basename: str | None
     uuid: str | None
     # Galaxy attaches these to the dataset.
-    hashes: list[dict[str, Any]]
-    sources: list[dict[str, Any]]
+    hashes: list[DatasetHashEditAttrs]
+    sources: list[DatasetSourceEditAttrs]
 
 
 class DatasetInstanceEditAttrs(TypedDict, total=False):
