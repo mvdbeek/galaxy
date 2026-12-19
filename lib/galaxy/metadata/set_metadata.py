@@ -51,7 +51,6 @@ from galaxy.job_execution.dataset_discovery import MaxDiscoveredFilesExceededErr
 from galaxy.job_execution.output_collect import (
     collect_dynamic_outputs,
     collect_primary_datasets,
-    SessionlessJobContext,
     validate_unnamed_outputs,
 )
 from galaxy.job_execution.output_files import (
@@ -69,6 +68,7 @@ from galaxy.metadata.output_datasets import (
     OutputsExportStore,
     UnsupportedOutputError,
 )
+from galaxy.metadata.sessionless_job_context import SessionlessJobContext
 from galaxy.model import (
     Dataset,
     DatasetInstance,

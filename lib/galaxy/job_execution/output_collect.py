@@ -8,7 +8,6 @@ from collections.abc import Callable
 from decimal import Decimal
 from typing import (
     Any,
-    Optional,
     TYPE_CHECKING,
 )
 
@@ -24,21 +23,15 @@ from galaxy.job_execution.dataset_discovery import (
     resolve_discovered_extension,
     UNSET,
 )
-from galaxy.job_execution.model_discovery import (
-    persist_elements_to_hdca,
-    SessionlessModelPersistenceContext,
-)
+from galaxy.job_execution.model_discovery import persist_elements_to_hdca
 from galaxy.job_execution.output_format import resolve_format_source
-from galaxy.model import (
-    Dataset,
-    DatasetInstance,
-    HistoryDatasetAssociation,
-    HistoryDatasetCollectionAssociation,
-)
 from galaxy.model.dataset_collections import builder
 from galaxy.model.dataset_collections.structure import UninitializedTree
 from galaxy.model.dataset_collections.type_description import COLLECTION_TYPE_DESCRIPTION_FACTORY
-from galaxy.objectstore import ObjectStore
+from galaxy.schema.states import (
+    DatasetState,
+    JobState,
+)
 from galaxy.tool_util.output_discovery import (
     CollectorT,
     dataset_collector,
@@ -63,14 +56,10 @@ from galaxy.util.job_output_paths import (
 
 if TYPE_CHECKING:
     from galaxy.model import (
-        Job,
+        DatasetInstance,
+        HistoryDatasetCollectionAssociation,
         LibraryFolder,
     )
-    from galaxy.model.store import (
-        BaseDirectoryImportModelStore,
-        DirectoryModelExportStore,
-    )
-    from galaxy.schema.states import JobState
 
 log = logging.getLogger(__name__)
 
@@ -267,7 +256,7 @@ class BaseJobContext(ModelPersistenceContext):
     allows_external_output_paths: bool
 
     @property
-    def input_datasets(self) -> dict[str, DatasetInstance | None]:
+    def input_datasets(self) -> dict[str, "DatasetInstance | None"]:
         inputs: dict[str, DatasetInstance | None] = {}
         if job := self.job:
             for association in job.input_datasets + job.input_library_datasets:
@@ -294,10 +283,10 @@ class BaseJobContext(ModelPersistenceContext):
     def change_datatype_actions(self) -> dict[str, Any]: ...
 
     @abc.abstractmethod
-    def create_hdca(self, name: str, structure: UninitializedTree) -> HistoryDatasetCollectionAssociation: ...
+    def create_hdca(self, name: str, structure: UninitializedTree) -> "HistoryDatasetCollectionAssociation": ...
 
     @abc.abstractmethod
-    def get_hdca(self, object_id) -> HistoryDatasetCollectionAssociation: ...
+    def get_hdca(self, object_id) -> "HistoryDatasetCollectionAssociation": ...
 
     @abc.abstractmethod
     def get_library_folder(self, destination: dict[str, Any]) -> "LibraryFolder": ...
@@ -309,43 +298,41 @@ class BaseJobContext(ModelPersistenceContext):
     def output_def(self, name: str) -> None | ToolOutput: ...
 
 
-class SessionlessJobContext(SessionlessModelPersistenceContext, BaseJobContext):
-    export_store: Optional["DirectoryModelExportStore"]
+class MetadataProcessJobContext:
+    """What a job context of the metadata process knows about the job from its metadata parameters.
 
-    def __init__(
+    The metadata process discovers outputs with the model
+    (:class:`galaxy.metadata.sessionless_job_context.SessionlessJobContext`) or without it
+    (:class:`galaxy.metadata.output_datasets.OutputsJobContext`). Both list this class first
+    among their bases, before the :class:`BaseJobContext` they implement.
+    """
+
+    metadata_params: dict[str, Any]
+    export_store: Any
+
+    def _init_from_metadata_params(
         self,
-        metadata_params,
+        metadata_params: dict[str, Any],
         tool_provided_metadata: BaseToolProvidedMetadata,
-        object_store: ObjectStore | None,
-        export_store: Optional["DirectoryModelExportStore"],
-        import_store: "BaseDirectoryImportModelStore",
-        working_directory: str,
         final_job_state: "JobState",
         max_discovered_files: int | None,
-        job: Optional["Job"] = None,
-    ):
-        # Missing capability keys identify params written by Galaxy versions
-        # that allowed these behaviors unconditionally. Preserve those jobs
-        # while ensuring all newly generated params carry explicit decisions.
-        allows_external_output_paths = metadata_params.get("allows_external_output_paths", True)
-        super().__init__(
-            object_store,
-            export_store,
-            working_directory,
-            allows_external_output_paths=allows_external_output_paths,
-        )
+        job: Any,
+    ) -> None:
         self.metadata_params = metadata_params
         self.tool_provided_metadata = tool_provided_metadata
-        self.import_store = import_store
         self.final_job_state = final_job_state
         self.max_discovered_files = float("inf") if max_discovered_files is None else max_discovered_files
         self.discovered_file_count = 0
         self._job = job
+        # Missing capability keys identify params written by Galaxy versions
+        # that allowed these behaviors unconditionally. Preserve those jobs
+        # while ensuring all newly generated params carry explicit decisions.
+        self.allows_external_output_paths = metadata_params.get("allows_external_output_paths", True)
         self.allows_unnamed_outputs = metadata_params.get("allows_unnamed_outputs", True)
 
     @property
     def metadata_source_provider(self) -> MetadataSourceProvider:
-        return MetadataSourceProvider(self.input_datasets)
+        return MetadataSourceProvider(self.input_datasets)  # type: ignore[attr-defined]
 
     @property
     def job(self):
@@ -354,10 +341,6 @@ class SessionlessJobContext(SessionlessModelPersistenceContext, BaseJobContext):
     @property
     def change_datatype_actions(self):
         return self.metadata_params.get("change_datatype_actions", {})
-
-    @property
-    def sa_session(self):
-        return self.import_store.sa_session
 
     def output_collection_def(self, name):
         tool_as_dict = self.metadata_params["tool"]
@@ -382,24 +365,6 @@ class SessionlessJobContext(SessionlessModelPersistenceContext, BaseJobContext):
     def job_id(self):
         return "non-session bound job"
 
-    def get_hdca(self, object_id):
-        hdca = self.sa_session.query(HistoryDatasetCollectionAssociation).find(int(object_id))
-        if hdca:
-            self.export_store.add_dataset_collection(hdca)
-            for collection_dataset in hdca.dataset_instances:
-                include_files = True
-                self.export_store.add_dataset(collection_dataset, include_files=include_files)
-                self.export_store.collection_datasets.add(collection_dataset.id)
-
-        return hdca
-
-    def add_dataset_collection(self, collection):
-        self.export_store.add_dataset_collection(collection)
-        for collection_dataset in collection.dataset_instances:
-            include_files = True
-            self.export_store.add_dataset(collection_dataset, include_files=include_files)
-            self.export_store.collection_datasets.add(collection_dataset.id)
-
     def add_output_dataset_association(self, name, dataset_instance):
         check_job_io_name_length(name)
         assert self.export_store
@@ -412,7 +377,7 @@ class SessionlessJobContext(SessionlessModelPersistenceContext, BaseJobContext):
         return self.metadata_params.get("implicit_collection_jobs_association_id")
 
 
-def collect_primary_datasets(job_context: BaseJobContext, output: dict[str, DatasetInstance], input_ext):
+def collect_primary_datasets(job_context: BaseJobContext, output: dict[str, "DatasetInstance"], input_ext):
     job_working_directory = job_context.job_working_directory
 
     # Loop through output file names, looking for generated primary
@@ -500,7 +465,7 @@ def collect_primary_datasets(job_context: BaseJobContext, output: dict[str, Data
                 job_context.add_output_dataset_association(f"__new_primary_file_{name}|{designation}__", primary_data)
             except JobOutputNameTooLongError:
                 assert primary_data.dataset is not None
-                primary_data.dataset.state = Dataset.states.DISCARDED
+                primary_data.dataset.state = DatasetState.DISCARDED
                 primary_data.dataset.file_size = Decimal(0)
                 job_context.add_datasets_to_history([primary_data], for_output_dataset=outdata)
                 raise
@@ -516,7 +481,7 @@ def collect_primary_datasets(job_context: BaseJobContext, output: dict[str, Data
                 except Exception:
                     # We don't want to fail here on a single "bad" discovered dataset
                     log.debug("set meta failed for %s", outdata, exc_info=True)
-                    outdata.state = HistoryDatasetAssociation.states.FAILED_METADATA
+                    outdata.state = DatasetState.FAILED_METADATA
             outdata.set_peek()
             outdata.discovered = True  # type: ignore[attr-defined]
             sa_session = job_context.sa_session
