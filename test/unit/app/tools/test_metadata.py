@@ -107,6 +107,23 @@ SET_METADATA_WITH_WRONG_OUTPUT_FILE = [
         "entry_point.set_metadata()"
     ),
 ]
+# Appends to an extra file of the outputs whose metadata is set without the model.
+SET_METADATA_WITH_WRONG_EXTRA_FILE = [
+    sys.executable,
+    "-c",
+    (
+        "import os; "
+        "import galaxy.job_execution.set_metadata as entry_point; "
+        "from galaxy.metadata.set_metadata import JobOutputs; "
+        "set_metadata = JobOutputs.set_metadata\n"
+        "def set_metadata_and_append(self):\n"
+        "    set_metadata(self)\n"
+        "    for dataset in self.outputs.values():\n"
+        "        open(os.path.join(dataset.extra_files_path, 'Log'), 'a').write('appended')\n"
+        "JobOutputs.set_metadata = set_metadata_and_append\n"
+        "entry_point.set_metadata()"
+    ),
+]
 SET_METADATA_WITH_WRONG_FILE_SIZE = [
     sys.executable,
     "-c",
@@ -589,6 +606,20 @@ class TestMetadata(TestCase, tools_support.UsesTools):
 
         differences = self._compare_metadata_paths(SET_METADATA_WITH_WRONG_OUTPUT_FILE)
         assert [difference["name"] for difference in differences] == [name]
+
+    def test_metadata_without_model_sets_composite_output_metadata(self):
+        self._setup_composite_output()
+
+        assert self._compare_metadata_paths() == []
+        assert self._metadata_result("out_file1") == [True, "Metadata has been set successfully"]
+
+    def test_metadata_paths_comparison_reports_extra_file_differences(self):
+        self._setup_composite_output()
+
+        differences = self._compare_metadata_paths(SET_METADATA_WITH_WRONG_EXTRA_FILE)
+        assert [difference["name"] for difference in differences] == [
+            "outputs_populated/datasets_attrs.txt[0]/dataset/extra_files/Log"
+        ]
 
     def test_metadata_without_model_fills_in_uploaded_output(self):
         self._setup_uploaded_output()
@@ -1130,6 +1161,27 @@ class TestMetadata(TestCase, tools_support.UsesTools):
         self._init_tool_for_path(source_file_name)
         output_dataset = self._create_output_dataset(extension=extension)
         shutil.copy(os.path.join(galaxy_directory(), "test-data", test_data), output_dataset.dataset.get_file_name())
+        self.app.model.session.commit()
+        self.metadata_command({"out_file1": output_dataset})
+        self._write_job_files()
+
+    def _setup_composite_output(self):
+        """Set up a job whose output is a composite dataset, whose files are its extra files."""
+        self.app.config.metadata_strategy = "extended"
+        # The registry the tests load by default has no composite datatypes.
+        self.app.datatypes_registry = example_datatype_registry_for_sample()
+        source_file_name = os.path.join(galaxy_directory(), "test/functional/tools/for_workflows/cat.xml")
+        self._init_tool_for_path(source_file_name)
+        output_dataset = self._create_output_dataset(extension="velvet")
+        self._write_output_dataset_contents(output_dataset, "<html></html>\n")
+        # Setting the metadata of a velvet dataset rewrites its primary file from them.
+        extra_files = {
+            "Sequences": ">read1\tACGT\n",
+            "Roadmaps": "1\t1\t21\t1\n",
+            "Log": "velveth /tmp/velvet 21 -shortPaired -fasta reads.fa\n",
+        }
+        for name, contents in extra_files.items():
+            self._write_file(os.path.join(output_dataset.extra_files_path, name), contents)
         self.app.model.session.commit()
         self.metadata_command({"out_file1": output_dataset})
         self._write_job_files()

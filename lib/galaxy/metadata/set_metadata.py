@@ -1165,8 +1165,6 @@ def _ensure_supported_output(
         if extension == "_sniff_":
             raise UnsupportedOutputError(f"The datatype of output {output_name} is sniffed")
         datatype = dataset.datatypes_registry.get_datatype_by_extension_or_default(extension)
-        if datatype.composite_type:
-            raise UnsupportedOutputError(f"Output {output_name} is a composite dataset")
         if dataset.dataset.store_by != "uuid" and any(
             isinstance(spec.param, FileParameter) for spec in datatype.metadata_spec.values()
         ):
