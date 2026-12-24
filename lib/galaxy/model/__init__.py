@@ -25,6 +25,7 @@ from collections import (
 from collections.abc import (
     Callable,
     Iterable,
+    Sequence,
 )
 from dataclasses import dataclass
 from datetime import (
@@ -2488,35 +2489,117 @@ class Job(Base, JobLike, UsesCreateAndUpdateTime, Dictifiable, Serializable):
                 shared_hda.info = info
 
     @staticmethod
-    def bulk_mark_deleting(sa_session, job_ids: list[int], info: str, supports_skip_locked: bool):
+    def finish_deleting(sa_session, job_ids: Sequence[int], supports_skip_locked: bool) -> list["Job"]:
         """
-        Mark these jobs as deleting and discard their outputs, like ``mark_deleted`` with jobs tracked in
-        the database, using a few statements per 1000 jobs.
+        Move deleting jobs to their final state and discard their outputs. The caller commits.
+
+        Returns the jobs that were moved. Jobs that are not deleting any more are left alone. With
+        ``supports_skip_locked`` this never waits for a row lock: a job is also left alone, still deleting, if another
+        transaction has locked it or one of its outputs. Call this again later for those.
         """
+
+        def lock(id_column, condition) -> list[int]:
+            return sa_session.scalars(
+                select(id_column)
+                .where(condition)
+                .order_by(id_column)
+                .with_for_update(skip_locked=supports_skip_locked, key_share=True)
+            ).all()
+
+        def touch(model_class, condition):
+            # A row locked by another transaction can be skipped, it is only an update time.
+            if ids := lock(model_class.id, condition):
+                sa_session.execute(
+                    update(model_class)
+                    .where(model_class.id.in_(ids))
+                    .values(update_time=update_time)
+                    .execution_options(synchronize_session=False)
+                )
+
         update_time = now()
-        # Chunked to stay below SQLite's limit on bound parameters per statement.
-        for chunk in chunk_iterable(job_ids):
-            # A dataset reused from the job cache keeps the id of the job that created it, so it isn't selected.
-            output_dataset_ids = select(Dataset.id).where(Dataset.job_id.in_(chunk))
+        locked_job_ids = lock(Job.id, and_(Job.id.in_(job_ids), Job.state == Job.states.DELETING))
+        # Deleting a single job has already discarded its outputs. A dataset reused from the job cache keeps the id of
+        # the job that created it, so it isn't selected.
+        job_id_by_dataset_id = dict(
             sa_session.execute(
-                update(Job)
-                .where(Job.id.in_(chunk))
-                .values(state=Job.states.DELETING, info=info, update_time=update_time)
+                select(Dataset.id, Dataset.job_id).where(
+                    Dataset.job_id.in_(locked_job_ids), Dataset.state.is_distinct_from(Dataset.states.DISCARDED)
+                )
+            ).all()
+        )
+        dataset_id_by_hda_id = dict(
+            sa_session.execute(
+                select(HistoryDatasetAssociation.id, HistoryDatasetAssociation.dataset_id).where(
+                    HistoryDatasetAssociation.dataset_id.in_(job_id_by_dataset_id)
+                )
+            ).all()
+        )
+        busy_dataset_ids = job_id_by_dataset_id.keys() - lock(Dataset.id, Dataset.id.in_(job_id_by_dataset_id))
+        busy_hda_ids = dataset_id_by_hda_id.keys() - lock(
+            HistoryDatasetAssociation.id, HistoryDatasetAssociation.id.in_(dataset_id_by_hda_id)
+        )
+        busy_dataset_ids |= {dataset_id_by_hda_id[hda_id] for hda_id in busy_hda_ids}
+        busy_job_ids = {job_id_by_dataset_id[dataset_id] for dataset_id in busy_dataset_ids}
+        final_job_ids = [job_id for job_id in locked_job_ids if job_id not in busy_job_ids]
+        if not final_job_ids:
+            return []
+
+        dataset_ids = [dataset_id for dataset_id, job_id in job_id_by_dataset_id.items() if job_id not in busy_job_ids]
+        if dataset_ids:
+            job_info = (
+                select(Job.info)
+                .join(Dataset, Dataset.job_id == Job.id)
+                .where(Dataset.id == HistoryDatasetAssociation.dataset_id)
+                .correlate(HistoryDatasetAssociation)
+                .scalar_subquery()
             )
             sa_session.execute(
                 update(Dataset)
-                .where(Dataset.job_id.in_(chunk))
+                .where(Dataset.id.in_(dataset_ids))
                 .values(state=Dataset.states.DISCARDED, update_time=update_time)
+                .execution_options(synchronize_session=False)
             )
             sa_session.execute(
                 update(HistoryDatasetAssociation)
-                .where(HistoryDatasetAssociation.dataset_id.in_(output_dataset_ids))
+                .where(HistoryDatasetAssociation.dataset_id.in_(dataset_ids))
                 .values(
-                    deleted=True, blurb="deleted", info=info, update_time=update_time, _peek="Job deleted", _state=None
+                    deleted=True,
+                    blurb="deleted",
+                    info=job_info,
+                    update_time=update_time,
+                    _peek="Job deleted",
+                    _state=None,
                 )
                 .execution_options(synchronize_session=False)
             )
-            Dataset._touch_collection_update_time_cte(sa_session, output_dataset_ids, supports_skip_locked)
+
+        # The jobs may have been loaded before they were locked.
+        jobs = sa_session.scalars(
+            select(Job).where(Job.id.in_(final_job_ids)).order_by(Job.id).execution_options(populate_existing=True)
+        ).all()
+        for job in jobs:
+            if job.stderr:
+                job.info = job.stderr
+                job.set_state(Job.states.ERROR)
+            else:
+                job.set_state(Job.states.DELETED)
+        sa_session.flush()
+
+        # What touch_dependent_update_times() does for a single job.
+        output_dataset_ids = select(Dataset.id).where(Dataset.job_id.in_(final_job_ids))
+        Dataset._touch_collection_update_time_cte(sa_session, output_dataset_ids, supports_skip_locked)
+        touch(HistoryDatasetCollectionAssociation, HistoryDatasetCollectionAssociation.job_id.in_(final_job_ids))
+        # Two statements, an OR of these conditions can't use the indexes.
+        touch(WorkflowInvocationStep, WorkflowInvocationStep.job_id.in_(final_job_ids))
+        touch(
+            WorkflowInvocationStep,
+            WorkflowInvocationStep.implicit_collection_jobs_id.in_(
+                select(ImplicitCollectionJobsJobAssociation.implicit_collection_jobs_id).where(
+                    ImplicitCollectionJobsJobAssociation.job_id.in_(final_job_ids)
+                )
+            ),
+        )
+        return jobs
 
     def mark_failed(self, info="Job execution failed", blurb=None, peek=None):
         """
@@ -10674,12 +10757,14 @@ class WorkflowInvocation(Base, UsesCreateAndUpdateTime, Dictifiable, Serializabl
             return True
         return False
 
-    def cancel_invocation_steps(self, supports_skip_locked: bool = False):
+    def cancel_invocation_steps(self, supports_skip_locked: bool = False) -> bool:
         """
-        Delete the unfinished jobs of this invocation, discard their outputs and cancel its subworkflows.
+        Mark the unfinished jobs of this invocation as deleting and cancel its subworkflows.
 
-        :param supports_skip_locked: whether the database supports ``FOR UPDATE SKIP LOCKED``. If so, collections
-            locked by a finishing job are skipped instead of waited for, which could deadlock.
+        The job handlers stop the deleting jobs and discard their outputs. Commits every 100 jobs, so that no job stays
+        locked for long. With ``supports_skip_locked`` jobs locked by another transaction are skipped, not waited for.
+
+        Returns whether all jobs were marked. If not, or if this is interrupted, call it again.
         """
         sa_session = required_object_session(self)
         step_job_ids = (
@@ -10694,22 +10779,30 @@ class WorkflowInvocation(Base, UsesCreateAndUpdateTime, Dictifiable, Serializabl
             )
             .filter(WorkflowInvocationStep.workflow_invocation_id == self.id)
         )
-        job_ids = list(
-            sa_session.scalars(
-                select(Job.id)
-                .filter(Job.id.in_(step_job_ids.union(collection_job_ids)))
-                .filter(~Job.state.in_(Job.not_cancellable_states))
-                .order_by(Job.id)
-                .with_for_update()
-            )
+        cancellable = ~Job.state.in_(Job.not_cancellable_states)
+        unfinished_job_ids = (
+            select(Job.id).where(Job.id.in_(step_job_ids.union(collection_job_ids)), cancellable).order_by(Job.id)
         )
-        if job_ids:
-            Job.bulk_mark_deleting(
-                sa_session,
-                job_ids,
-                "Job deleted because its workflow invocation was cancelled.",
-                supports_skip_locked,
+        job_ids = sa_session.scalars(unfinished_job_ids).all()
+        for chunk in chunk_iterable(job_ids, size=100):
+            # Checks the state again, a job may have finished since.
+            locked_job_ids = (
+                select(Job.id)
+                .where(Job.id.in_(chunk), cancellable)
+                .order_by(Job.id)
+                .with_for_update(skip_locked=supports_skip_locked, key_share=True)
             )
+            sa_session.execute(
+                update(Job)
+                .where(Job.id.in_(locked_job_ids))
+                .values(
+                    state=Job.states.DELETING,
+                    info="Job deleted because its workflow invocation was cancelled.",
+                    update_time=now(),
+                )
+                .execution_options(synchronize_session=False)
+            )
+            sa_session.commit()
 
         for invocation in self.subworkflow_invocations:
             subworkflow_invocation = invocation.subworkflow_invocation
@@ -10718,6 +10811,7 @@ class WorkflowInvocation(Base, UsesCreateAndUpdateTime, Dictifiable, Serializabl
                 subworkflow_invocation.add_message(InvocationCancellationUserRequest(reason="user_request"))
             sa_session.add(subworkflow_invocation)
         sa_session.commit()
+        return sa_session.scalars(unfinished_job_ids.limit(1)).first() is None
 
     def mark_cancelled(self):
         self.state = WorkflowInvocation.states.CANCELLED

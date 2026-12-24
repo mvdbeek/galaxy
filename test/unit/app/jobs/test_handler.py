@@ -13,7 +13,10 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import (
+    select,
+    update,
+)
 from sqlalchemy.engine import make_url
 
 from galaxy import model
@@ -26,7 +29,9 @@ from galaxy.jobs.handler import (
     JOB_ERROR,
     JOB_USER_OVER_TOTAL_WALLTIME,
     JOB_WAIT,
+    JobGrabber,
     JobHandlerQueue,
+    JobHandlerStopQueue,
 )
 from galaxy.jobs.job_destination import JobDestination
 from galaxy.jobs.manager import JobManager
@@ -40,7 +45,11 @@ from galaxy.model.database_utils import DbUrl
 from galaxy.model.unittest_utils import GalaxyDataTestApp
 from galaxy.model.unittest_utils.model_testing_utils import create_and_drop_database
 from galaxy.util import now
-from galaxy.web_stack.handlers import ConfiguresHandlers
+from galaxy.web_stack import ApplicationStack
+from galaxy.web_stack.handlers import (
+    ConfiguresHandlers,
+    HANDLER_ASSIGNMENT_METHODS,
+)
 
 if TYPE_CHECKING:
     from galaxy.jobs import JobWrapper
@@ -606,3 +615,256 @@ def test_unmappable_new_job_fails_without_mapping_again(handler):
     failed = handler.app.model.context.get(model.Job, job)
     assert failed.state == "error"
     assert failed.info == "No destination can run this job."
+
+
+@pytest.mark.parametrize("handler", ["sqlite", "postgresql"], indirect=True)
+def test_job_deleted_while_over_walltime_keeps_outputs(handler):
+    job_id = handler.job(handler.user())
+    session = handler.app.model.context
+    output = model.HistoryDatasetAssociation(dataset=model.Dataset(state="discarded"))
+    session.get(model.Job, job_id).add_output_dataset("out1", output)
+    session.commit()
+
+    def delete_job(*args):
+        with handler.app.model.engine.begin() as conn:
+            conn.execute(update(model.Job).where(model.Job.id == job_id).values(state="deleting"))
+        return JOB_USER_OVER_TOTAL_WALLTIME, handler.destination
+
+    handler.queue._JobHandlerQueue__verify_job_ready = delete_job
+    handler.poll()
+
+    session.expire_all()
+    assert session.get(model.Job, job_id).state == "deleting"
+    assert session.get(model.Job, job_id).output_datasets[0].dataset.dataset.state == "discarded"
+
+
+class StopQueueHarness:
+    """Run the stop queue against a real database, recording the calls to the job runner."""
+
+    def __init__(self, handler: HandlerHarness, monkeypatch):
+        self.app = handler.app
+        self.app.application_stack = ApplicationStack(self.app)
+        self.handler = handler
+        self.user_id = handler.user()
+        self.stopped: list[int] = []
+        # What another database connection sees while the job runner is called.
+        self.committed_when_stopped: list[tuple[str, str]] = []
+        self.unstoppable: set[int] = set()
+        monkeypatch.setattr("galaxy.jobs.handler.JobWrapper", Mock())
+        self.queue = JobHandlerStopQueue(self.app, SimpleNamespace(stop=self.stop))
+
+    def stop(self, job, job_wrapper):
+        self.stopped.append(job.id)
+        self.committed_when_stopped.append(self.states(job.id))
+        if job.id in self.unstoppable:
+            raise RuntimeError("Runner unavailable.")
+
+    def job(self, state="deleting", **values):
+        job_id = self.handler.job(self.user_id, state=state)
+        session = self.app.model.context
+        output = model.HistoryDatasetAssociation(dataset=model.Dataset(state="running"))
+        session.get(model.Job, job_id).add_output_dataset("out1", output)
+        self.handler.update_job(job_id, **{"job_runner_name": "local", **values})
+        return job_id
+
+    def states(self, job_id):
+        """The committed state of a job and of its output. On PostgreSQL this fails if one of the rows is locked."""
+        stmt = select(model.Job.state, model.Dataset.state).join(model.Dataset, model.Dataset.job_id == model.Job.id)
+        with self.app.model.engine.connect() as conn:
+            job_state, dataset_state = conn.execute(
+                stmt.where(model.Job.id == job_id).with_for_update(nowait=True)
+            ).one()
+        return job_state, dataset_state
+
+    def poll(self):
+        self.stopped.clear()
+        self.committed_when_stopped.clear()
+        self.queue._JobHandlerStopQueue__monitor_step()  # type: ignore[attr-defined]
+        return self.stopped[:]
+
+
+@pytest.fixture
+def stop_queue(handler, monkeypatch):
+    return StopQueueHarness(handler, monkeypatch)
+
+
+BOTH_DATABASES = pytest.mark.parametrize("handler", ["sqlite", "postgresql"], indirect=True)
+
+
+@BOTH_DATABASES
+def test_stop_queue_commits_before_calling_the_runner(stop_queue):
+    stop_queue.queue.delete_batch_size = 2
+    jobs = [stop_queue.job() for _ in range(3)]
+    never_dispatched = [stop_queue.job(job_runner_name=None) for _ in range(3)]
+    foreign = stop_queue.job(handler="other_handler")
+
+    assert stop_queue.poll() == jobs
+    assert stop_queue.committed_when_stopped == [("deleted", "discarded")] * 3
+    assert [stop_queue.states(job) for job in never_dispatched] == [("deleted", "discarded")] * 3
+    assert stop_queue.states(foreign) == ("deleting", "running")
+    assert stop_queue.poll() == []
+
+
+@BOTH_DATABASES
+def test_stop_queue_moves_stopping_jobs_to_stopped(stop_queue):
+    job = stop_queue.job(state=model.Job.states.STOPPING)
+
+    assert stop_queue.poll() == [job]
+    assert stop_queue.committed_when_stopped == [("stopped", "running")]
+
+
+@BOTH_DATABASES
+def test_deleting_job_with_stderr_ends_in_error(stop_queue):
+    job = stop_queue.job(tool_stderr="Something failed")
+
+    assert stop_queue.poll() == [job]
+    assert stop_queue.states(job) == ("error", "discarded")
+    assert stop_queue.app.model.context.get(model.Job, job).info == "Something failed"
+
+
+@BOTH_DATABASES
+def test_runner_failure_is_retried_without_blocking_other_jobs(stop_queue, monkeypatch):
+    clock = Mock(return_value=100.0)
+    monkeypatch.setattr("galaxy.jobs.handler.time.monotonic", clock)
+    jobs = [stop_queue.job() for _ in range(2)]
+    stop_queue.unstoppable.add(jobs[0])
+
+    assert stop_queue.poll() == jobs
+    assert stop_queue.poll() == []
+    clock.return_value += 1
+    assert stop_queue.poll() == [jobs[0]]
+    # The delay has doubled.
+    clock.return_value += 1
+    assert stop_queue.poll() == []
+    stop_queue.unstoppable.clear()
+    clock.return_value += 1
+    assert stop_queue.poll() == [jobs[0]]
+    clock.return_value += 1000
+    assert stop_queue.poll() == []
+
+
+@BOTH_DATABASES
+def test_runner_failure_is_not_retried_forever(stop_queue, monkeypatch):
+    clock = Mock(return_value=0.0)
+    monkeypatch.setattr("galaxy.jobs.handler.time.monotonic", clock)
+    stop_queue.queue.max_stop_attempts = 2
+    job = stop_queue.job()
+    stop_queue.unstoppable.add(job)
+
+    attempts = []
+    for _ in range(4):
+        attempts.extend(stop_queue.poll())
+        clock.return_value += 1000
+    assert attempts == [job, job]
+
+
+@BOTH_DATABASES
+def test_job_that_fails_to_delete_does_not_block_its_batch(stop_queue, monkeypatch):
+    jobs = [stop_queue.job(job_runner_name=None) for _ in range(3)]
+    finish_deleting = model.Job.finish_deleting
+
+    def fail_for_one_job(sa_session, job_ids, supports_skip_locked):
+        if jobs[1] in job_ids:
+            raise RuntimeError("Can't delete this job.")
+        return finish_deleting(sa_session, job_ids, supports_skip_locked)
+
+    monkeypatch.setattr(model.Job, "finish_deleting", staticmethod(fail_for_one_job))
+
+    stop_queue.poll()
+    assert [stop_queue.states(job)[0] for job in jobs] == ["deleted", "deleting", "deleted"]
+
+
+@BOTH_DATABASES
+def test_untracked_jobs_are_stopped_unless_finished(stop_queue):
+    stop_queue.queue.track_jobs_in_database = False
+    deleted, finished = stop_queue.job(state="deleted"), stop_queue.job(state="ok")
+    # Cancelling a workflow invocation marks jobs as deleting without putting them in the queue.
+    cancelled = stop_queue.job()
+    for job in (deleted, finished):
+        stop_queue.queue.put(job)
+
+    assert stop_queue.poll() == [cancelled, deleted]
+    assert stop_queue.states(cancelled) == ("deleted", "discarded")
+
+
+@BOTH_DATABASES
+def test_job_deleted_before_it_was_grabbed_is_finished(stop_queue):
+    job = stop_queue.job(handler="_default_", job_runner_name=None)
+    grabber = JobGrabber(
+        stop_queue.app,
+        handler_assignment_method=(
+            HANDLER_ASSIGNMENT_METHODS.DB_SKIP_LOCKED
+            if stop_queue.app.application_stack.supports_skip_locked()
+            else HANDLER_ASSIGNMENT_METHODS.DB_TRANSACTION_ISOLATION
+        ),
+        self_handler_tags=["_default_"],
+        handler_tags=["_default_"],
+    )
+
+    stop_queue.poll()
+    assert stop_queue.states(job) == ("deleting", "running")
+    grabber.grab_unhandled_items()
+    stop_queue.poll()
+    assert stop_queue.states(job) == ("deleted", "discarded")
+
+
+@pytest.mark.parametrize("locked", [model.Job, model.Dataset, model.HistoryDatasetAssociation])
+def test_stop_queue_skips_jobs_locked_by_another_transaction(stop_queue, locked):
+    """A finishing job holds these locks, and waiting for it would keep the other jobs of the batch locked."""
+    busy, other = (stop_queue.job(job_runner_name=None) for _ in range(2))
+    output = stop_queue.app.model.context.get(model.Job, busy).output_datasets[0].dataset
+    locked_id = {
+        model.Job: busy,
+        model.Dataset: output.dataset_id,
+        model.HistoryDatasetAssociation: output.id,
+    }[locked]
+    stop_queue.app.model.context.remove()
+
+    with stop_queue.app.model.engine.begin() as conn:
+        conn.execute(select(locked.id).where(locked.id == locked_id).with_for_update()).all()
+        stop_queue.poll()
+        assert stop_queue.states(other) == ("deleted", "discarded")
+    assert stop_queue.states(busy) == ("deleting", "running")
+    stop_queue.poll()
+    assert stop_queue.states(busy) == ("deleted", "discarded")
+
+
+def test_finishing_job_keeps_its_outputs(stop_queue):
+    """A job that finishes while the stop queue looks at it isn't deleted afterwards."""
+    job = stop_queue.job()
+    with stop_queue.app.model.engine.begin() as conn:
+        conn.execute(update(model.Job).where(model.Job.id == job).values(state="ok"))
+        assert stop_queue.poll() == []
+    assert stop_queue.poll() == []
+    assert stop_queue.states(job) == ("ok", "running")
+
+
+def test_cancelling_an_invocation_skips_locked_jobs(stop_queue):
+    """Waiting for a busy job would keep the other jobs locked."""
+    busy, other = stop_queue.job(state="running"), stop_queue.job(state="new")
+    session = stop_queue.app.model.context
+    workflow = model.Workflow()
+    workflow.stored_workflow = model.StoredWorkflow(user=session.get(model.User, stop_queue.user_id))
+    invocation = model.WorkflowInvocation()
+    invocation.workflow = workflow
+    for index, job_id in enumerate((busy, other)):
+        step = model.WorkflowStep()
+        step.order_index = index
+        step.type = "tool"
+        workflow.steps.append(step)
+        invocation_step = model.WorkflowInvocationStep()
+        invocation_step.workflow_step = step
+        invocation_step.job = session.get(model.Job, job_id)
+        invocation.steps.append(invocation_step)
+    session.add(invocation)
+    session.commit()
+
+    with stop_queue.app.model.engine.begin() as conn:
+        conn.execute(select(model.Job.id).where(model.Job.id == busy).with_for_update()).all()
+        assert invocation.cancel_invocation_steps(supports_skip_locked=True) is False
+        session.commit()
+        assert stop_queue.states(other)[0] == "deleting"
+    assert stop_queue.states(busy)[0] == "running"
+    assert invocation.cancel_invocation_steps(supports_skip_locked=True) is True
+    session.commit()
+    assert stop_queue.states(busy)[0] == "deleting"

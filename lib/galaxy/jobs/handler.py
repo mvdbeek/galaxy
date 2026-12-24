@@ -7,6 +7,7 @@ import datetime
 import os
 import time
 from collections import defaultdict
+from collections.abc import Sequence
 from queue import (
     Empty,
     Queue,
@@ -46,6 +47,7 @@ from galaxy.managers.jobs import get_jobs_to_check_at_startup
 from galaxy.model.base import check_database_connection
 from galaxy.structured_app import MinimalManagerApp
 from galaxy.util import (
+    chunk_iterable,
     now,
     unicodify,
 )
@@ -144,7 +146,8 @@ class ItemGrabber:
 
     def setup_query(self):
         if self.grab_model is model.Job:
-            grab_condition = self.grab_model.state == self.grab_model.states.NEW
+            # The stop queue only sees jobs assigned to its handler, so a job deleted before it was grabbed needs one too.
+            grab_condition = self.grab_model.state.in_((self.grab_model.states.NEW, self.grab_model.states.DELETING))
         elif self.grab_model is model.WorkflowInvocation:
             grab_condition = self.grab_model.state.in_(
                 (
@@ -646,13 +649,13 @@ class JobHandlerQueue(BaseJobHandlerQueue):
                     log.info("(%d) Job deleted by admin while still queued", job.id)
                 elif job_state == JOB_USER_OVER_TOTAL_WALLTIME:
                     log.info("(%d) User (%s) is over total walltime limit: job paused", job.id, job.user_id)
-                    job.set_state(model.Job.states.PAUSED)
-                    for dataset_assoc in job.output_datasets + job.output_library_datasets:
-                        assert dataset_assoc.dataset.dataset is not None
-                        dataset_assoc.dataset.dataset.state = model.Dataset.states.PAUSED
-                        dataset_assoc.dataset.info = "Execution of this dataset's job is paused because you were over your total job runtime at the time it was ready to run"
-                        self.sa_session.add(dataset_assoc.dataset.dataset)
-                    self.sa_session.add(job)
+                    if job.set_state(model.Job.states.PAUSED):
+                        for dataset_assoc in job.output_datasets + job.output_library_datasets:
+                            assert dataset_assoc.dataset.dataset is not None
+                            dataset_assoc.dataset.dataset.state = model.Dataset.states.PAUSED
+                            dataset_assoc.dataset.info = "Execution of this dataset's job is paused because you were over your total job runtime at the time it was ready to run"
+                            self.sa_session.add(dataset_assoc.dataset.dataset)
+                        self.sa_session.add(job)
                 elif job_state == JOB_ERROR:
                     # A more informative message is shown wherever the job state is set to error
                     pass
@@ -1301,9 +1304,16 @@ class JobHandlerStopQueue(BaseJobHandlerQueue):
     A queue for jobs which need to be terminated prematurely.
     """
 
+    #: Deleting jobs finished per transaction. Their rows and those of their outputs stay locked until it is committed.
+    delete_batch_size = 50
+    #: Attempts to stop a job in its runner. The delay doubles after each one, so the last is after about 17 minutes.
+    max_stop_attempts = 11
+
     def __init__(self, app: MinimalManagerApp, dispatcher):
         super().__init__(app, dispatcher)
         # self.queue contains tuples: (job_id, error message)
+        # Jobs to stop again because their runner raised an exception: (attempts, time of the next attempt), by job id.
+        self._failed_stops: dict[int, tuple[int, float]] = {}
 
         name = "JobHandlerStopQueue.monitor_thread"
         self._init_monitor_thread(name, target=self.__monitor, config=app.config)
@@ -1328,33 +1338,92 @@ class JobHandlerStopQueue(BaseJobHandlerQueue):
             # Sleep
             self._monitor_sleep(1)
 
-    def __delete(self, job: model.Job, error_msg: str | None):
-        final_state = job.states.DELETED
-        if error_msg is not None:
-            final_state = job.states.ERROR
-            job.info = error_msg
-        job.set_final_state(final_state)
-        self.sa_session.add(job)
-        self.sa_session.flush()
-
-    def __stop(self, job: model.Job):
-        job.set_state(job.states.STOPPED)
-        self.sa_session.add(job)
-        self.sa_session.flush()
-
     def __monitor_step(self):
         """
         Called repeatedly by `monitor` to stop jobs.
+
+        Commits before each call to a job runner. Those calls can be slow, and no row may stay locked meanwhile.
         """
-        # Pull all new jobs from the queue at once
-        jobs_to_check: list[tuple[model.Job, str | None]] = []
-        with self.sa_session.begin():
-            self._add_newly_deleted_jobs(jobs_to_check)
+        try:
+            # Most jobs of a cancelled workflow invocation were never dispatched, so there is no runner to call.
+            undispatched_job_ids = self._get_job_ids(model.Job.states.DELETING, model.Job.job_runner_name.is_(None))
+            for job_ids in chunk_iterable(undispatched_job_ids, self.delete_batch_size):
+                self._finish_deleting(job_ids)
+            # One at a time: a job is not stopped if this process dies between the commit and the call to the runner.
+            for job_id in self._get_job_ids(model.Job.states.DELETING, model.Job.job_runner_name.is_not(None)):
+                for job in self._finish_deleting((job_id,)):
+                    self._stop_in_runner(job)
+            for job_id in self._get_job_ids(model.Job.states.STOPPING):
+                job = self.sa_session.get(model.Job, job_id)
+                assert job
+                stopped = job.set_state(model.Job.states.STOPPED)
+                self.sa_session.commit()
+                if stopped:
+                    self._stop_in_runner(job)
+            for job_id, (_, next_attempt) in list(self._failed_stops.items()):
+                if time.monotonic() >= next_attempt:
+                    job = self.sa_session.get(model.Job, job_id)
+                    assert job
+                    self._stop_in_runner(job)
             try:
-                self._pull_from_queue(jobs_to_check)
+                queued_job_ids = self._pull_from_queue()
             except StopSignalException:
                 return
-            self._check_jobs(jobs_to_check)
+            for job_id in queued_job_ids:
+                job = self.sa_session.get(model.Job, job_id)
+                assert job
+                if job.state in (model.Job.states.OK, model.Job.states.ERROR):
+                    # terminated before it got here
+                    log.debug("Job %s already finished, not deleting or stopping", job.id)
+                else:
+                    self._stop_in_runner(job)
+        finally:
+            self.sa_session.remove()
+
+    def _get_job_ids(self, state: model.Job.states, *conditions: "ColumnExpressionArgument[bool]") -> Sequence[int]:
+        stmt = (
+            select(model.Job.id)
+            .where(model.Job.state == state, model.Job.handler == self.app.config.server_name, *conditions)
+            .order_by(model.Job.id)
+        )
+        job_ids = self.sa_session.scalars(stmt).all()
+        self.sa_session.commit()
+        return job_ids
+
+    def _finish_deleting(self, job_ids: Sequence[int]) -> list[model.Job]:
+        """Commit the final state of deleting jobs and their outputs, and return the jobs left to stop in their runner."""
+        try:
+            jobs = model.Job.finish_deleting(
+                self.sa_session, job_ids, self.app.application_stack.supports_skip_locked()
+            )
+            self.sa_session.commit()
+            return jobs
+        except Exception:
+            log.exception("Failed to delete jobs %s", job_ids)
+            self.sa_session.rollback()
+        if len(job_ids) == 1:
+            return []
+        # Don't let one job keep the others from being deleted.
+        return [job for job_id in job_ids for job in self._finish_deleting((job_id,))]
+
+    def _stop_in_runner(self, job: model.Job) -> None:
+        job_id = job.id
+        try:
+            if job.job_runner_name is not None:
+                # tell the dispatcher to stop the job
+                job_wrapper = JobWrapper(job, self, use_persisted_destination=True)
+                self.dispatcher.stop(job, job_wrapper)
+            self.sa_session.commit()
+            self._failed_stops.pop(job_id, None)
+        except Exception:
+            self.sa_session.rollback()
+            attempts = self._failed_stops.get(job_id, (0, 0.0))[0] + 1
+            if attempts < self.max_stop_attempts:
+                log.exception("(%s) Failed to stop job in its runner, will try again", job_id)
+                self._failed_stops[job_id] = (attempts, time.monotonic() + 2 ** (attempts - 1))
+            else:
+                log.exception("(%s) Failed to stop job in its runner %d times, giving up", job_id, attempts)
+                self._failed_stops.pop(job_id, None)
 
     def put(self, job_id: int, error_msg: str | None = None):
         if not self.track_jobs_in_database:
@@ -1373,59 +1442,18 @@ class JobHandlerStopQueue(BaseJobHandlerQueue):
             self.shutdown_monitor()
             log.info("job handler stop queue stopped")
 
-    def _add_newly_deleted_jobs(self, jobs_to_check: list[tuple[model.Job, str | None]]):
-        if self.track_jobs_in_database:
-            newly_deleted_jobs = self._get_new_jobs()
-            for job in newly_deleted_jobs:
-                # job.stderr is always a string (job.job_stderr + job.tool_stderr, possibly `''`),
-                # while any `not None` message returned in self.queue.get_nowait() is interpreted
-                # as an error, so here we use None if job.stderr is false-y
-                jobs_to_check.append((job, job.stderr or None))
-
-    def _get_new_jobs(self):
-        states = (model.Job.states.DELETING, model.Job.states.STOPPING)
-        stmt = select(model.Job).filter(
-            model.Job.state.in_(states) & (model.Job.handler == self.app.config.server_name)
-        )
-        return self.sa_session.scalars(stmt).all()
-
-    def _pull_from_queue(self, jobs_to_check: list[tuple[model.Job, str | None]]):
-        # Pull jobs from the queue (in the case of Administrative stopped jobs)
+    def _pull_from_queue(self) -> list[int]:
+        """Return the ids of the jobs to stop that are not tracked in the database."""
+        job_ids = []
         try:
             while 1:
                 message = self.queue.get_nowait()
                 if message is self.STOP_SIGNAL:
                     raise StopSignalException()
-                job_id, error_msg = message
-                job = self.sa_session.get(model.Job, job_id)
-                assert job
-                jobs_to_check.append((job, error_msg))
+                job_ids.append(message[0])
         except Empty:
             pass
-
-    def _check_jobs(self, jobs_to_check: list[tuple[model.Job, str | None]]):
-        for job, error_msg in jobs_to_check:
-            if (
-                job.state
-                not in (
-                    job.states.DELETING,
-                    job.states.DELETED,
-                    job.states.STOPPING,
-                    job.states.STOPPED,
-                )
-                and job.finished
-            ):
-                # terminated before it got here
-                log.debug("Job %s already finished, not deleting or stopping", job.id)
-                continue
-            if job.state == job.states.DELETING:
-                self.__delete(job, error_msg)
-            elif job.state == job.states.STOPPING:
-                self.__stop(job)
-            if job.job_runner_name is not None:
-                # tell the dispatcher to stop the job
-                job_wrapper = JobWrapper(job, self, use_persisted_destination=True)
-                self.dispatcher.stop(job, job_wrapper)
+        return job_ids
 
 
 class DefaultJobDispatcher:

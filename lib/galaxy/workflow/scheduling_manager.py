@@ -574,7 +574,11 @@ class WorkflowRequestMonitor(Monitors):
                     return None
             try:
                 if workflow_invocation.state == workflow_invocation.states.CANCELLING:
-                    workflow_invocation.cancel_invocation_steps(self.app.application_stack.supports_skip_locked())
+                    if not workflow_invocation.cancel_invocation_steps(
+                        self.app.application_stack.supports_skip_locked()
+                    ):
+                        # Some jobs were locked. The invocation is still cancelling, so the next poll tries again.
+                        return False
                     workflow_invocation.mark_cancelled()
                     session.commit()
                     self.update_time_tracking_dict.pop(invocation_id, None)
