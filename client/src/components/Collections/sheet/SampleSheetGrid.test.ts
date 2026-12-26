@@ -60,7 +60,13 @@ beforeEach(() => {
         ),
         http.get("/api/datatypes", ({ response }) =>
             response(200).json([
-                { extension: "fastqsanger", description: "FASTQ", description_url: null, display_in_upload: true },
+                {
+                    extension: "fastqsanger",
+                    description: "FASTQ",
+                    description_url: null,
+                    display_in_upload: true,
+                    chunkable: false,
+                },
             ]),
         ),
     );

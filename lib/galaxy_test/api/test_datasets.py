@@ -867,6 +867,18 @@ class TestDatasetsApi(ApiTestCase):
         chunk_3 = self._display_chunk(dataset_id, 28, 1)
         assert chunk_3["ck_data"] == "10  20  30  40"
 
+    def test_tabular_preview_chunk_through_display_endpoint(self, history_id):
+        contents = "".join(f"row{i}\t{i}\n" for i in range(100))
+        hda = self.dataset_populator.new_dataset(history_id, content=contents, wait=True, file_type="tabular")
+
+        response = self._get(f"datasets/{hda['id']}/display", {"preview": True, "offset": 0, "ck_size": 20})
+
+        self._assert_status_code_is(response, 200)
+        chunk = response.json()
+        # Only whole lines, and nothing past the requested size
+        assert chunk["ck_data"] == "row0\t0\nrow1\t1\n"
+        assert chunk["column_names"] == [None, None]
+
     def test_connectivity_table_chunking_through_display_endpoint(self, history_id):
         ct_dataset = self.dataset_populator.new_dataset(
             history_id, content=open(self.test_data_resolver.get_filename("1.ct"), "rb"), file_type="ct", wait=True

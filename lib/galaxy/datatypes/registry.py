@@ -366,6 +366,7 @@ class Registry:
                                 if hasattr(datatype_instance, "get_display_behavior")
                                 else None
                             ),
+                            "chunkable": getattr(datatype_instance, "CHUNKABLE", False),
                         }
                         composite_files = datatype_instance.get_composite_files()
                         if composite_files:

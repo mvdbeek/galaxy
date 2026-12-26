@@ -18,11 +18,9 @@ from galaxy.datatypes.sniff import (
     iter_headers,
 )
 from galaxy.datatypes.tabular import (
-    column_index_header_cell,
     MAX_DATA_LINES,
     Tabular,
 )
-from galaxy.util import unicodify
 
 log = logging.getLogger(__name__)
 
@@ -1140,22 +1138,13 @@ class SffFlow(Tabular):
         except Exception as e:
             log.warning(f"SffFlow set_meta {e}")
 
-    def make_html_table(self, dataset: DatasetProtocol, skipchars: list | None = None, **kwargs) -> str:
-        """Create HTML table, used for displaying peek"""
-        skipchars = skipchars or []
-        try:
-            out = '<table cellspacing="0" cellpadding="3">'
-
-            # Generate column header
-            out += "<tr>"
-            out += column_index_header_cell("1", "Name")
-            out += column_index_header_cell("2", "Flows")
-            for i in range(3, dataset.metadata.columns + 1):
-                base = dataset.metadata.flow_order[(i + 1) % 4]
-                out += column_index_header_cell(str(i), base)
-            out += "</tr>"
-            out += self.make_html_peek_rows(dataset, skipchars=skipchars)
-            out += "</table>"
-        except Exception as exc:
-            out = f"Can't create peek: {unicodify(exc)}"
-        return out
+    def column_headers(
+        self,
+        dataset: DatasetProtocol,
+        column_names: list | None = None,
+        column_parameter_alias: dict | None = None,
+    ) -> list[str | None]:
+        columns = dataset.metadata.columns or 0
+        flow_order = dataset.metadata.flow_order
+        flows = [flow_order[(i + 1) % 4] for i in range(3, columns + 1)]
+        return ["Name", "Flows", *flows][:columns]

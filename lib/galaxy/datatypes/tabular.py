@@ -4,6 +4,7 @@ Tabular datatype
 
 import abc
 import binascii
+import codecs
 import csv
 import logging
 import os
@@ -11,6 +12,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import zlib
 from json import dumps
 from typing import (
     cast,
@@ -83,6 +85,10 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 MAX_DATA_LINES = 100000
+# Upper limit for the part of a dataset that is read to preview its first lines
+MAX_PREVIEW_SIZE = 2**16
+# Compressed formats whose start can't be decompressed on its own: bzip2, xz and zip
+OTHER_COMPRESSION_MAGICS = (b"BZh", b"\xfd7zXZ\x00", b"PK\x03\x04")
 
 
 def column_index_header_cell(number: str, name: str | None = None) -> str:
@@ -177,6 +183,46 @@ class TabularData(Text):
         self, trans: "ProvidesAppContext", dataset: DatasetProtocol, offset: int = 0, ck_size: int | None = None
     ) -> str:
         ck_data, last_read = self._read_chunk(trans, dataset, offset, ck_size)
+        return self._dump_chunk(dataset, ck_data, last_read)
+
+    def get_preview_chunk(
+        self, trans: "GalaxyWebTransaction", dataset: DatasetProtocol, ck_size: int | None = None
+    ) -> str:
+        """Chunk with the first lines of the dataset, read from at most `MAX_PREVIEW_SIZE` bytes.
+
+        Unlike `get_chunk`, this doesn't pull the whole dataset into the object store cache if the store can
+        read a part of it, and a line that doesn't fit is cut instead of read to its end. The chunk is only
+        meant to be shown on its own: `get_chunk` can't continue from the offset of a cut line.
+        """
+        auth = ObjectStoreAuth(user=trans.user)
+        size = min(ck_size, MAX_PREVIEW_SIZE) if ck_size and ck_size > 0 else MAX_PREVIEW_SIZE
+        if dataset.dataset.external_filename:
+            # Linked data isn't in the object store
+            with open(dataset.get_file_name(auth=auth), "rb") as fh:
+                head = fh.read(MAX_PREVIEW_SIZE)
+        else:
+            head = trans.app.object_store.get_data_head(dataset.dataset, MAX_PREVIEW_SIZE, auth=auth)
+        content = head[:size]
+        if head.startswith(compression_utils.GZIP_MAGIC):
+            try:
+                content = compression_utils.decompress_gzip_head(head, size)
+            except zlib.error:
+                raise InvalidFileFormatError("Dataset appears to be a corrupt compressed file, cannot display.")
+        elif head.startswith(OTHER_COMPRESSION_MAGICS):
+            # get_chunk reads the cached file, which only this call pulls with the user's credentials
+            dataset.get_file_name(auth=auth)
+            return self.get_chunk(trans, dataset, 0, size)
+        reached_end = len(head) < MAX_PREVIEW_SIZE and len(content) < size
+        try:
+            # The last character may be cut, unless this is the end of the file
+            ck_data = codecs.getincrementaldecoder("utf-8")().decode(content, final=reached_end)
+        except UnicodeDecodeError:
+            raise InvalidFileFormatError("Dataset appears to contain binary data, cannot display.")
+        if not reached_end and "\n" in ck_data:
+            ck_data = ck_data[: ck_data.rindex("\n") + 1]
+        return self._dump_chunk(dataset, ck_data, len(ck_data.encode("utf-8")))
+
+    def _dump_chunk(self, dataset: DatasetProtocol, ck_data: str, last_read: int) -> str:
         return dumps(
             {
                 "ck_data": util.unicodify(ck_data),
@@ -218,6 +264,8 @@ class TabularData(Text):
     ):
         headers = kwd.pop("headers", {})
         preview = util.string_as_bool(preview)
+        if preview and offset == 0:
+            return self.get_preview_chunk(trans, dataset, ck_size), headers
         fname = dataset.get_file_name(auth=ObjectStoreAuth(user=trans.user))
         if offset is not None:
             return self.get_chunk(trans, dataset, offset, ck_size), headers
@@ -1644,10 +1692,7 @@ class ConnectivityTable(Tabular):
                 i += 1
         return False
 
-    def get_chunk(
-        self, trans: "ProvidesAppContext", dataset: DatasetProtocol, offset: int = 0, ck_size: int | None = None
-    ) -> str:
-        ck_data, last_read = self._read_chunk(trans, dataset, offset, ck_size)
+    def _dump_chunk(self, dataset: DatasetProtocol, ck_data: str, last_read: int) -> str:
         try:
             # The ConnectivityTable format has several derivatives of which one is delimited by (multiple) spaces.
             # By converting these spaces back to tabs, chunks can still be interpreted by tab delimited file parsers
@@ -1659,14 +1704,7 @@ class ConnectivityTable(Tabular):
         except ValueError:
             pass  # 1 or 0 lines left
 
-        return dumps(
-            {
-                "ck_data": util.unicodify(ck_data),
-                "offset": last_read,
-                "data_line_offset": self.data_line_offset,
-                "column_names": self.column_headers(dataset),
-            }
-        )
+        return super()._dump_chunk(dataset, ck_data, last_read)
 
 
 @build_sniff_from_prefix

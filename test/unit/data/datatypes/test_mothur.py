@@ -108,3 +108,11 @@ def test_sabund_sniff_with_heading_line(tmp_path):
     path = tmp_path / "input"
     path.write_text("label\tnumOtus\tOtu1\tOtu2\nunique\t2\t94\t2\n0.03\t2\t75\t6\n")
     assert Sabund().sniff_prefix(FilePrefix(str(path))) is True
+
+
+def test_sff_flow_names_columns_by_flow_order(tmp_path):
+    dataset = _dataset(tmp_path, "5\nread1\t5\t1.0\t0.0\t1.0\t0.0\t2.0\n")
+    dataset.metadata.columns = 7
+    dataset.metadata.flow_order = "TACG"
+
+    assert SffFlow().column_headers(dataset) == ["Name", "Flows", "T", "A", "C", "G", "T"]

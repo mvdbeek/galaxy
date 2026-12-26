@@ -64,6 +64,11 @@ class DatatypeDetails(BaseModel):
         title="Display behavior",
         description="How this datatype behaves when displayed with preview=True: 'inline' (can be displayed in browser) or 'download' (triggers download)",
     )
+    chunkable: bool = Field(
+        default=False,
+        title="Chunkable",
+        description="If True, datasets of this type are tables whose lines can be displayed in chunks, by passing `offset` to the dataset display endpoint",
+    )
 
 
 class DatatypesMap(BaseModel):

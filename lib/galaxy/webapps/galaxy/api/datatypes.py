@@ -233,6 +233,7 @@ class FastAPIDatatypes:
             "display_behavior": (
                 dt_object.get_display_behavior() if hasattr(dt_object, "get_display_behavior") else None
             ),
+            "chunkable": getattr(dt_object, "CHUNKABLE", False),
         }
 
         # Add composite files if applicable

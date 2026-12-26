@@ -156,6 +156,7 @@ class ConfigSerializer(base.ModelSerializer):
             "helpsite_url": _use_config,
             "lims_doc_url": _defaults_to("https://usegalaxy.org/u/rkchak/p/sts"),
             "default_locale": _use_config,
+            "serve_xss_vulnerable_mimetypes": _use_config,
             "enable_tool_recommendations": _use_config,
             "enable_account_interface": _use_config,
             "tool_recommendation_model_path": _use_config,

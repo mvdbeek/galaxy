@@ -1,4 +1,6 @@
+import bz2
 import csv
+import gzip
 import json
 import tempfile
 from typing import (
@@ -14,17 +16,21 @@ from galaxy.datatypes.interval import (
 )
 from galaxy.datatypes.tabular import (
     column_index_header_cell,
+    ConnectivityTable,
     CSV,
     GeoCSV,
     MAX_DATA_LINES,
+    MAX_PREVIEW_SIZE,
     Pileup,
     Tabular,
     TSV,
 )
 from galaxy.exceptions import (
+    InvalidFileFormatError,
     MalformedContents,
     RequestParameterInvalidException,
 )
+from galaxy.util.bunch import Bunch
 from .util import (
     MockDataset,
     MockMetadata,
@@ -351,6 +357,113 @@ def test_interval_preview_chunk_names_column_parameters(tmp_path):
     chunk = json.loads(interval.get_chunk(cast(Any, None), dataset, 0, 1024))
 
     assert chunk["column_names"] == [None, "Chrom", "Start", "End", "Strand"]
+
+
+class RemoteObjectStore:
+    """Object store whose objects are expensive to pull, so only their start may be read."""
+
+    def __init__(self, content: bytes):
+        self.content = content
+        self.requested_sizes: list[int] = []
+
+    def get_data_head(self, obj, size: int, auth=None) -> bytes:
+        assert auth.user == "the user"
+        self.requested_sizes.append(size)
+        return self.content[:size]
+
+
+class RemoteDataset(MockDataset):
+    def get_file_name(self, sync_cache=True, auth=None):
+        raise AssertionError("The preview pulled the whole dataset")
+
+
+def _preview(content: bytes, ck_size: int | None, datatype=None, columns=2):
+    datatype = datatype or Tabular()
+    dataset = RemoteDataset(id=1)
+    dataset.dataset = Bunch(external_filename=None)
+    dataset.metadata = MockMetadata(spec=datatype.metadata_spec, columns=columns, column_names=[])
+    object_store = RemoteObjectStore(content)
+    trans = Bunch(app=Bunch(object_store=object_store), user="the user")
+    chunk, headers = datatype.display_data(trans, dataset, preview="True", offset=0, ck_size=ck_size)
+    assert object_store.requested_sizes == [MAX_PREVIEW_SIZE]
+    return json.loads(chunk)
+
+
+@pytest.mark.parametrize("compress", [bytes, gzip.compress], ids=["plain", "gzip"])
+def test_preview_chunk_reads_only_the_start(compress):
+    lines = "".join(f"chr{i}\t{i}\n" for i in range(20000))
+
+    chunk = _preview(compress(lines.encode()), 1024)
+
+    assert 0 < len(chunk["ck_data"]) <= 1024
+    assert chunk["ck_data"].endswith("\n")
+    assert lines.startswith(chunk["ck_data"])
+    assert chunk["offset"] == len(chunk["ck_data"])
+
+
+@pytest.mark.parametrize("compress", [bytes, gzip.compress], ids=["plain", "gzip"])
+def test_preview_chunk_keeps_last_line_without_newline(compress):
+    assert _preview(compress(b"a\t1\nb\t2"), 1024)["ck_data"] == "a\t1\nb\t2"
+
+
+def test_preview_chunk_of_small_size_from_gzip():
+    assert _preview(gzip.compress(b"a\t1\nb\t2\n"), 5)["ck_data"] == "a\t1\n"
+
+
+def test_preview_chunk_pulls_other_compressed_formats_with_user_credentials(tmp_path):
+    source = tmp_path / "input.tabular.bz2"
+    source.write_bytes(bz2.compress(b"a\t1\n"))
+    auths = []
+
+    class CachedDataset(MockDataset):
+        def get_file_name(self, sync_cache=True, auth=None):
+            auths.append(auth)
+            return str(source)
+
+    dataset = CachedDataset(id=1)
+    dataset.dataset = Bunch(external_filename=None)
+    dataset.metadata = MockMetadata(spec=Tabular.metadata_spec, columns=2, column_names=[])
+    trans = Bunch(app=Bunch(object_store=RemoteObjectStore(source.read_bytes())), user="the user")
+
+    chunk = json.loads(Tabular().get_preview_chunk(cast(Any, trans), cast(Any, dataset)))
+
+    assert chunk["ck_data"].strip() == "a\t1"
+    assert auths[0].user == "the user"
+
+
+def test_preview_chunk_cuts_long_line():
+    # The cut falls inside the two bytes of a character
+    chunk = _preview(b"a\t" + "é".encode() * MAX_PREVIEW_SIZE, MAX_PREVIEW_SIZE * 10 + 1)
+
+    assert chunk["ck_data"].startswith("a\té")
+    assert len(chunk["ck_data"].encode()) in (MAX_PREVIEW_SIZE, MAX_PREVIEW_SIZE - 1)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [b"\x80\x81\x82\n", b"a\t\xe9", b"\x1f\x8bnot really gzip"],
+    ids=["binary", "latin-1 end", "corrupt gzip"],
+)
+def test_preview_chunk_rejects_undisplayable_content(content):
+    with pytest.raises(InvalidFileFormatError):
+        _preview(content, None)
+
+
+def test_preview_chunk_uses_the_chunk_format_of_the_datatype():
+    chunk = _preview(b"2 ENERGY = -1  name\n1 G  0  2  9  1\n    2 G  1  3  8  2\n", None, ConnectivityTable(), 6)
+
+    assert chunk["ck_data"].splitlines()[1:] == ["1\tG\t0\t2\t9\t1", "2\tG\t1\t3\t8\t2"]
+
+
+def test_preview_chunk_of_linked_data_reads_the_linked_file(tmp_path):
+    source = tmp_path / "linked.tabular"
+    source.write_text("a\t1\n")
+    dataset = _dataset_with_metadata(tmp_path, Tabular(), "a\t1\n")
+    dataset.dataset = Bunch(external_filename=str(source))
+
+    chunk = json.loads(Tabular().get_preview_chunk(cast(Any, Bunch(user=None)), dataset))
+
+    assert chunk["ck_data"] == "a\t1\n"
 
 
 def test_column_index_header_cell_escapes_name():

@@ -32,6 +32,12 @@ class TestDatatypesApi(ApiTestCase):
             self._assert_has_keys(datatype, "extension", "description", "description_url")
             assert datatype["extension"] != HIDDEN_DURING_UPLOAD_DATATYPE
 
+    def test_show_tells_which_datatypes_are_chunkable(self):
+        for datatype, chunkable in {"bed": True, "vcf": True, "txt": False, "png": False}.items():
+            response = self._get(f"datatypes/{datatype}")
+            self._assert_status_code_is(response, 200)
+            assert response.json()["chunkable"] is chunkable
+
     def test_mapping(self):
         response = self._get("datatypes/mapping")
         self._assert_status_code_is(response, 200)

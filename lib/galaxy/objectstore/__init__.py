@@ -451,7 +451,7 @@ class ObjectStore(metaclass=abc.ABCMeta):
         raise NotImplementedError()
 
     @abc.abstractmethod
-    def get_data_head(self, obj, size: int) -> bytes:
+    def get_data_head(self, obj, size: int, auth: ObjectStoreAuth | None = None) -> bytes:
         """Return the first `size` bytes of `obj` (fewer if it is smaller) as stored in the backing store.
 
         Unlike `get_data`, caching stores read these bytes from their backend instead of their cache: the
@@ -885,10 +885,10 @@ class BaseObjectStore(ObjectStore):
         # Stores that cannot stream their objects remotely (e.g. disk) get this no-op default.
         return None
 
-    def get_data_head(self, obj, size: int) -> bytes:
+    def get_data_head(self, obj, size: int, auth: ObjectStoreAuth | None = None) -> bytes:
         if size <= 0:
             return b""
-        return self._invoke("get_data_head", obj, size=size)
+        return self._invoke("get_data_head", obj, size=size, auth=auth)
 
     def list_files(self, obj, extra_dir: str) -> list[str]:
         return self._invoke("list_files", obj, extra_dir=extra_dir)

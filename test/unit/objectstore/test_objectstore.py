@@ -1582,6 +1582,7 @@ def test_get_data_head_disk_store_reads_the_start_of_the_file():
         directory.write("the stored data", "files1/000/dataset_1.dat")
         assert object_store.get_data_head(MockDataset(1), 10) == b"the stored"
         assert object_store.get_data_head(MockDataset(1), 100) == b"the stored data"
+        assert object_store.get_data_head(MockDataset(1), 10, auth=ObjectStoreAuth()) == b"the stored"
 
 
 def test_get_data_head_disk_store_fails_for_a_missing_object():

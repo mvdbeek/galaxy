@@ -131,7 +131,9 @@ DisplayOffsetQueryParam = Query(
     default=None,
     description=(
         "Set this for datatypes that allow chunked display through the display_data method to enable "
-        "chunking. This specifies a byte offset into the target dataset's display."
+        "chunking. This specifies a byte offset into the target dataset's display. For tabular datatypes, "
+        "an offset of 0 together with `preview` returns only the first lines, from at most 64 KiB, for display "
+        "on their own: the last line may be cut, so don't request further chunks from the returned offset."
     ),
 )
 

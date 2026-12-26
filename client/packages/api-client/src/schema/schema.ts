@@ -12553,6 +12553,12 @@ export interface components {
         /** DatatypeDetails */
         DatatypeDetails: {
             /**
+             * Chunkable
+             * @description If True, datasets of this type are tables whose lines can be displayed in chunks, by passing `offset` to the dataset display endpoint
+             * @default false
+             */
+            chunkable: boolean;
+            /**
              * Composite files
              * @description A collection of files composing this data type
              */
@@ -37476,7 +37482,7 @@ export interface operations {
                 to_ext?: string | null;
                 /** @description The query parameter 'raw' should be considered experimental and may be dropped at some point in the future without warning. Generally, data should be processed by its datatype prior to display. */
                 raw?: boolean;
-                /** @description Set this for datatypes that allow chunked display through the display_data method to enable chunking. This specifies a byte offset into the target dataset's display. */
+                /** @description Set this for datatypes that allow chunked display through the display_data method to enable chunking. This specifies a byte offset into the target dataset's display. For tabular datatypes, an offset of 0 together with `preview` returns only the first lines, from at most 64 KiB, for display on their own: the last line may be cut, so don't request further chunks from the returned offset. */
                 offset?: number | null;
                 /** @description If offset is set, this recommends 'how large' the next chunk should be. This is not respected or interpreted uniformly and should be interpreted as a very loose recommendation. Different datatypes interpret 'largeness' differently - for bam datasets this is a number of lines whereas for tabular datatypes this is interpreted as a number of bytes. */
                 ck_size?: number | null;
@@ -37531,7 +37537,7 @@ export interface operations {
                 to_ext?: string | null;
                 /** @description The query parameter 'raw' should be considered experimental and may be dropped at some point in the future without warning. Generally, data should be processed by its datatype prior to display. */
                 raw?: boolean;
-                /** @description Set this for datatypes that allow chunked display through the display_data method to enable chunking. This specifies a byte offset into the target dataset's display. */
+                /** @description Set this for datatypes that allow chunked display through the display_data method to enable chunking. This specifies a byte offset into the target dataset's display. For tabular datatypes, an offset of 0 together with `preview` returns only the first lines, from at most 64 KiB, for display on their own: the last line may be cut, so don't request further chunks from the returned offset. */
                 offset?: number | null;
                 /** @description If offset is set, this recommends 'how large' the next chunk should be. This is not respected or interpreted uniformly and should be interpreted as a very loose recommendation. Different datatypes interpret 'largeness' differently - for bam datasets this is a number of lines whereas for tabular datatypes this is interpreted as a number of bytes. */
                 ck_size?: number | null;
@@ -42769,7 +42775,7 @@ export interface operations {
                 to_ext?: string | null;
                 /** @description The query parameter 'raw' should be considered experimental and may be dropped at some point in the future without warning. Generally, data should be processed by its datatype prior to display. */
                 raw?: boolean;
-                /** @description Set this for datatypes that allow chunked display through the display_data method to enable chunking. This specifies a byte offset into the target dataset's display. */
+                /** @description Set this for datatypes that allow chunked display through the display_data method to enable chunking. This specifies a byte offset into the target dataset's display. For tabular datatypes, an offset of 0 together with `preview` returns only the first lines, from at most 64 KiB, for display on their own: the last line may be cut, so don't request further chunks from the returned offset. */
                 offset?: number | null;
                 /** @description If offset is set, this recommends 'how large' the next chunk should be. This is not respected or interpreted uniformly and should be interpreted as a very loose recommendation. Different datatypes interpret 'largeness' differently - for bam datasets this is a number of lines whereas for tabular datatypes this is interpreted as a number of bytes. */
                 ck_size?: number | null;
@@ -42825,7 +42831,7 @@ export interface operations {
                 to_ext?: string | null;
                 /** @description The query parameter 'raw' should be considered experimental and may be dropped at some point in the future without warning. Generally, data should be processed by its datatype prior to display. */
                 raw?: boolean;
-                /** @description Set this for datatypes that allow chunked display through the display_data method to enable chunking. This specifies a byte offset into the target dataset's display. */
+                /** @description Set this for datatypes that allow chunked display through the display_data method to enable chunking. This specifies a byte offset into the target dataset's display. For tabular datatypes, an offset of 0 together with `preview` returns only the first lines, from at most 64 KiB, for display on their own: the last line may be cut, so don't request further chunks from the returned offset. */
                 offset?: number | null;
                 /** @description If offset is set, this recommends 'how large' the next chunk should be. This is not respected or interpreted uniformly and should be interpreted as a very loose recommendation. Different datatypes interpret 'largeness' differently - for bam datasets this is a number of lines whereas for tabular datatypes this is interpreted as a number of bytes. */
                 ck_size?: number | null;

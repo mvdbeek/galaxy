@@ -7,6 +7,7 @@ import os
 import tarfile
 import tempfile
 import zipfile
+import zlib
 from collections.abc import (
     Iterable,
     Iterator,
@@ -40,6 +41,8 @@ except ImportError:
 
 
 log = logging.getLogger(__name__)
+
+GZIP_MAGIC = b"\x1f\x8b"
 
 FileObjTypeStr = IO[str] | io.TextIOWrapper
 FileObjTypeBytes = gzip.GzipFile | bz2.BZ2File | lzma.LZMAFile | IO[bytes]
@@ -146,6 +149,27 @@ def get_fileobj_raw(
         return compressed_format, io.TextIOWrapper(cast(IO[bytes], fh), encoding="utf-8")
     else:
         return compressed_format, fh
+
+
+def decompress_gzip_head(head: bytes, max_length: int) -> bytes:
+    """Decompress up to `max_length` bytes from `head`, the possibly cut off start of a gzip file.
+
+    Reads on through the members of a multi-member file (e.g. BGZF).
+
+    >>> content = gzip.compress(b"first,") + gzip.compress(b"second")
+    >>> decompress_gzip_head(content, 100)
+    b'first,second'
+    >>> decompress_gzip_head(content, 8)
+    b'first,se'
+    >>> decompress_gzip_head(content[:-10], 8)
+    b'first,se'
+    """
+    data = b""
+    while head.startswith(GZIP_MAGIC) and len(data) < max_length:
+        decompressor = zlib.decompressobj(wbits=zlib.MAX_WBITS | 16)
+        data += decompressor.decompress(head, max_length - len(data))
+        head = decompressor.unused_data
+    return data
 
 
 def file_iter(fname: str, sep: Any | None = None) -> Iterator[list[str]]:
