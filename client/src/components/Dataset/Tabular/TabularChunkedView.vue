@@ -1,29 +1,23 @@
 <script setup lang="ts">
 import { useInfiniteScroll } from "@vueuse/core";
 import axios from "axios";
-import { parse } from "csv-parse/sync";
 import { computed, reactive, ref } from "vue";
 
-import type { HDADetailed } from "@/api";
 import type { TableField } from "@/components/Common/GTable.types";
 import { getAppRoot } from "@/onload/loadConfig";
 import { errorMessageAsString } from "@/utils/simple-error";
 
+import {
+    fitRow,
+    getColumnHeaders,
+    getDelimiter,
+    parseChunkData,
+    type TabularChunk,
+    type TabularDataset,
+} from "./tabularChunk";
+
 import GAlert from "@/components/BaseComponents/GAlert.vue";
 import GTable from "@/components/Common/GTable.vue";
-
-interface TabularChunk {
-    ck_data: string;
-    offset: number;
-    data_line_offset: number;
-    column_names?: (string | null)[];
-}
-
-interface TabularDataset extends HDADetailed {
-    metadata_columns?: number;
-    metadata_column_types?: string[];
-    metadata_column_names?: string[];
-}
 
 interface TabularChunkedViewProps {
     options: TabularDataset;
@@ -70,17 +64,7 @@ const columnStyle = computed(() => {
     return columnStyle;
 });
 
-const fieldKeys = computed(() => {
-    return Array.from({ length: columns.value.length }, (_, index) => `column_${index}`);
-});
-
-const headers = computed(() => {
-    return fieldKeys.value.map((key, index) => {
-        const name = columns.value[index];
-        const label = name ? `Column ${index + 1}: ${name}` : `Column ${index + 1}`;
-        return { key, number: index + 1, name, label, title: `${label}. Galaxy metadata, not part of the file.` };
-    });
-});
+const headers = computed(() => getColumnHeaders(columns.value.length, columns.value));
 
 function headSlot(key: string) {
     return `head(${key})`;
@@ -101,12 +85,8 @@ const tableRows = computed(() => {
         const paddedRow =
             row.length < columns.value.length ? row.concat(Array(columns.value.length - row.length).fill("")) : row;
 
-        return Object.fromEntries(fieldKeys.value.map((key, index) => [key, paddedRow[index] ?? ""]));
+        return Object.fromEntries(headers.value.map(({ key }, index) => [key, paddedRow[index] ?? ""]));
     });
-});
-
-const delimiter = computed(() => {
-    return props.options.file_ext === "csv" ? "," : "\t";
 });
 
 const chunkUrl = computed(() => {
@@ -117,70 +97,16 @@ function processChunk(chunk: TabularChunk) {
     if (chunk.column_names) {
         chunkColumnNames.value = chunk.column_names;
     }
-    // parsedChunk is a 2d array of strings
-    let parsedChunk: string[][];
-    try {
-        parsedChunk = parse(chunk.ck_data, { delimiter: delimiter.value, relax_quotes: true });
-    } catch {
-        // If this blows up it's likely data in a comment or header line
-        // (e.g. VCF files) so just split it by newline first then parse
-        // each line individually.
-        parsedChunk = chunk.ck_data
-            .trim()
-            .split("\n")
-            .map((line) => {
-                try {
-                    const parsedLine = parse(line, { delimiter: delimiter.value })[0];
-                    return parsedLine || [line];
-                } catch {
-                    // Failing lines get passed through intact for row-level
-                    // rendering/parsing.
-                    return [line];
-                }
-            });
-    }
+    const parsedChunk = parseChunkData(chunk.ck_data, getDelimiter(props.options));
     const skippedLines = offset.value === 0 ? chunk.data_line_offset || 0 : 0;
     parsedChunk.forEach((row: string[], index: number) => {
         if (index >= skippedLines) {
             // TODO test perf of a batch update instead of individual row pushes?
-            tabularData.rows.push(processRow(row));
+            tabularData.rows.push(fitRow(row, columns.value.length));
         }
     });
     // update new offset
     offset.value = chunk.offset;
-}
-
-function processRow(row: string[]) {
-    const num_columns = columns.value.length;
-    if (row.length === num_columns) {
-        // pass through
-        return row;
-    } else if (row.length > num_columns) {
-        // SAM file or like format with optional metadata included.
-        return row.slice(0, num_columns - 1).concat([row.slice(num_columns - 1).join("\t")]);
-    } else if (row.length === 1) {
-        // Try to split by comma first
-        let rowDataSplit = row[0]!.split(",");
-        if (rowDataSplit.length === num_columns) {
-            return rowDataSplit;
-        }
-        // Try to split by tab
-        rowDataSplit = row[0]!.split("\t");
-        if (rowDataSplit.length === num_columns) {
-            return rowDataSplit;
-        }
-        // Try to split by space
-        rowDataSplit = row[0]!.split(" ");
-        if (rowDataSplit.length === num_columns) {
-            return rowDataSplit;
-        }
-        return row;
-    } else {
-        // rowData.length is greater than one, but less than num_columns.  Render cells and pad tds.
-        // Possibly a SAM file or like format with optional metadata missing.
-        // Could also be a tabular file with a line with missing columns.
-        return row.concat(Array(num_columns - row.length).fill(""));
-    }
 }
 
 async function nextChunk() {

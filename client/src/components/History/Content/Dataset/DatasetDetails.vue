@@ -10,6 +10,7 @@ import type { ItemUrls } from ".";
 import DatasetActions from "./DatasetActions.vue";
 import DatasetMiscInfo from "./DatasetMiscInfo.vue";
 import GLink from "@/components/BaseComponents/GLink.vue";
+import DatasetPreview from "@/components/Dataset/Preview/DatasetPreview.vue";
 
 const datasetStore = useDatasetStore();
 
@@ -70,7 +71,7 @@ function toggleHighlights() {
                     :show-highlight="showHighlight"
                     :item-urls="itemUrls"
                     @toggleHighlights="toggleHighlights" />
-                <pre v-if="result.peek" v-sanitize-html="result.peek" class="dataset-peek p-1" />
+                <DatasetPreview :dataset="result" />
             </div>
         </div>
         <div v-else class="dataset">

@@ -45,6 +45,25 @@ class TestHistoryDatasetState(SeleniumTestCase, UsesHistoryItemAssertions, UsesU
 
     @selenium_test
     @managed_history
+    def test_previews_are_loaded_from_the_dataset(self):
+        history_id = self.current_history_id()
+        self.dataset_populator.new_dataset(history_id, content="chr1\t10\nchr2\t20\n", file_type="tabular", wait=True)
+        with open(self.get_filename("454Score.png"), "rb") as image:
+            self.dataset_populator.new_dataset(history_id, content=image, file_type="png", wait=True)
+
+        self.history_panel_click_item_title(1, wait=True)
+        assert "chr2" in self.history_panel_item_component(hid=1).table_preview.wait_for_text()
+
+        self.history_panel_click_item_title(2, wait=True)
+        image_preview = self.history_panel_item_component(hid=2).image_preview.wait_for_visible()
+        self._wait_on(
+            lambda *_: self.execute_script("return arguments[0].naturalWidth > 0;", image_preview),
+            "image preview to load",
+        )
+        self.screenshot("history_panel_dataset_previews")
+
+    @selenium_test
+    @managed_history
     def test_dataset_change_dbkey(self):
         item = self._prepare_dataset()
         self.assert_item_dbkey_displayed_as(FIRST_HID, "?")

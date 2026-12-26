@@ -7,6 +7,7 @@ export const useDatatypeStore = defineStore("datatypeStore", {
     state: () => ({
         uploadDatatypes: [],
         datatypeDetails: {},
+        datatypeDetailsRequests: {},
     }),
     getters: {
         getUploadDatatypes: (state) => {
@@ -35,13 +36,17 @@ export const useDatatypeStore = defineStore("datatypeStore", {
                 return this.datatypeDetails[extension];
             }
 
+            // Datasets of the same datatype are often expanded together, share the request between them
+            this.datatypeDetailsRequests[extension] ??= fetchDatatypeDetails(extension);
             try {
-                const details = await fetchDatatypeDetails(extension);
+                const details = await this.datatypeDetailsRequests[extension];
                 this.datatypeDetails[extension] = details;
                 return details;
             } catch (err) {
                 console.error(`Error: unable to load datatype details for ${extension}`, err);
                 return null;
+            } finally {
+                delete this.datatypeDetailsRequests[extension];
             }
         },
     },

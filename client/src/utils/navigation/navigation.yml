@@ -323,6 +323,9 @@ history_panel:
       datatype: '${_} .not-loading .datatype .value'
       info: '${_} .not-loading .info .value'
       peek: '${_} .not-loading .dataset-peek'
+      # tables loaded from the dataset, stored peeks are a <pre>
+      table_preview: '${_} .not-loading div.dataset-peek table'
+      image_preview: '${_} .dataset-image-preview img'
       toolhelp_title: '${_} .toolhelp strong'
 
       # Title buttons...

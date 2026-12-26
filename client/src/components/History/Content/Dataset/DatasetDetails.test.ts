@@ -1,6 +1,6 @@
 import { createTestingPinia } from "@pinia/testing";
 import { getLocalVue, withPlugins } from "@tests/vitest/helpers";
-import { mount, shallowMount } from "@vue/test-utils";
+import { flushPromises, mount, shallowMount } from "@vue/test-utils";
 import { describe, expect, it, vi } from "vitest";
 
 import { sanitizeHtml } from "@/directives/sanitizeHtml";
@@ -10,7 +10,7 @@ import DatasetDetails from "./DatasetDetails.vue";
 const PEEK = '<table cellspacing="0" cellpadding="3"><tr><td>chr1</td><td>100</td></tr></table>';
 
 describe("History DatasetDetails", () => {
-    it("renders the dataset peek through v-sanitize-html", () => {
+    it("renders the dataset peek through v-sanitize-html", async () => {
         vi.mocked(sanitizeHtml).mockImplementation((html) => `<span class="sanitized">${html}</span>`);
         const pinia = createTestingPinia({
             createSpy: vi.fn,
@@ -21,7 +21,9 @@ describe("History DatasetDetails", () => {
             localVue: getLocalVue(),
             pinia,
             propsData: { id: "abc", itemUrls: {} },
+            stubs: { DatasetPreview: false },
         });
+        await flushPromises();
 
         expect(sanitizeHtml).toHaveBeenCalledWith(PEEK, "default");
         expect(wrapper.find("pre.dataset-peek .sanitized td").text()).toBe("chr1");
